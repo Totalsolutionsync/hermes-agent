@@ -62,8 +62,11 @@ from .quality_feedback import (
     POST_TIMEOUT_SECONDS,
     QualityFeedbackReporter,
     detect_correction,
+    is_system_message,
     human_text,
+    is_transient_recall_failure,
     memory_ids,
+    miss_metadata,
     miss_reason,
     short_text,
 )
@@ -72,6 +75,9 @@ from .schemas import ALL_TOOL_SCHEMAS
 logger = logging.getLogger(__name__)
 
 _TERMINAL_HERMES_STATUSES = frozenset({"completed", "cancelled"})
+# Recall GETs: one retry after a short backoff for a dropped connection / timeout / 5xx.
+RECALL_RETRY_ATTEMPTS = 2
+RECALL_RETRY_BACKOFF_SECONDS = 0.4
 
 # M4: Keywords that indicate content concerns the Kynver/AgentOS operating domain.
 # Only qualified/specific forms are included to avoid false-positives on generic terms
@@ -477,8 +483,28 @@ class KynverMemoryProvider(MemoryProvider):
                 **fields,
             )
 
-    def _record_miss(self, query: str, reason: str) -> None:
-        self._record_feedback("retrieval_miss", "negative", query, query_text=query, note=reason)
+    def _record_miss(self, query: str, reason: str, exc: Optional[BaseException] = None) -> None:
+        # Cron jobs and harness notices (delegation results etc.) are not the owner
+        # asking for something; a failed lookup there is pipeline noise, not a memory miss.
+        if self._platform == "cron" or is_system_message(query):
+            return
+        self._record_feedback(
+            "retrieval_miss", "negative", query, query_text=query, note=reason,
+            metadata=miss_metadata(reason, exc),
+        )
+
+    def _recall_with_retry(self, path: str) -> Any:
+        """One GET with a single short backoff retry for transient transport failures
+        (dropped connection, timeout, 5xx edge). 4xx and 429 fail immediately."""
+        client = self._require_client()
+        for attempt in range(RECALL_RETRY_ATTEMPTS):
+            try:
+                return client.get(path, timeout=self._client_timeout)
+            except Exception as exc:
+                if attempt + 1 >= RECALL_RETRY_ATTEMPTS or not is_transient_recall_failure(exc):
+                    raise
+                time.sleep(RECALL_RETRY_BACKOFF_SECONDS * (attempt + 1))
+        raise RuntimeError("unreachable")  # pragma: no cover
 
     def _record_retrieval(self, query: str, candidates: list, injected: list) -> None:
         if not candidates:
@@ -700,7 +726,7 @@ class KynverMemoryProvider(MemoryProvider):
                 note = "Served from a recent result; Kynver is rate-limited right now."
             else:
                 try:
-                    payload = self._require_client().get(
+                    payload = self._recall_with_retry(
                         memory_search_path(
                             q=query,
                             k=DEFAULT_SEARCH_LIMIT,
@@ -708,12 +734,11 @@ class KynverMemoryProvider(MemoryProvider):
                             purpose="explicit_recall",
                             surface="operator",
                         ),
-                        timeout=self._client_timeout,
                     )
                 except Exception as exc:
                     self._mark_degraded("memory.prefetch", exc)
                     guard.note_failure(exc)
-                    self._record_miss(query, miss_reason(exc))
+                    self._record_miss(query, miss_reason(exc), exc)
                     payload = guard.stale(query)
                     if payload is None:
                         waiting = guard.cooldown_remaining()
@@ -902,7 +927,7 @@ class KynverMemoryProvider(MemoryProvider):
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         self._turn_number = turn_number
-        phrase = "" if kwargs.get("author_is_bot") or self._platform == "cron" else detect_correction(message)
+        phrase = "" if kwargs.get("author_is_bot") or self._platform == "cron" or is_system_message(message) else detect_correction(message)
         if phrase:
             # correctionReasonClass stays unset: the daily scan / operator classifies it.
             self._record_feedback(
@@ -1399,7 +1424,7 @@ class KynverMemoryProvider(MemoryProvider):
                 timeout=self._client_timeout,
             )
         except Exception as exc:
-            self._record_miss(query or key, miss_reason(exc))
+            self._record_miss(query or key, miss_reason(exc), exc)
             raise
         self._mark_success("memory.search")
         settings = load_context_settings()
