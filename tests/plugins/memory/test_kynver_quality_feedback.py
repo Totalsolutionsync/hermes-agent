@@ -200,6 +200,8 @@ def test_observe_only_and_config_opt_out_record_nothing(hermes_home):
         '[IMPORTANT: The user has invoked the "github-pr-workflow" skill, indicating they want you to follow its '
         "instructions. The full skill content is loaded below.]\n\nRemember that CI must pass.",
         '[Replying to: "Both are relaunched, the last worker had already done most of it"]\n\nlooks good, ship it',
+        "[ASYNC DELEGATION COMPLETE — deleg_1]\nThe worker said this was already done.",
+        "[IMPORTANT: Background process proc_1 matched your watch pattern; it is already done.]",
         "Please dig into this\n\n<memory-context>\nWill said we agreed on Friday\n</memory-context>",
     ],
 )
@@ -222,3 +224,102 @@ def test_correction_after_reply_quote_is_still_detected(hermes_home):
 
     assert len(client.feedback) == 1
     assert "i already told" in client.feedback[0]["note"]
+
+
+def test_system_message_lookup_is_not_a_retrieval_miss(hermes_home):
+    from plugins.memory.kynver.quality_feedback import is_system_message
+
+    assert is_system_message("  [ASYNC DELEGATION COMPLETE — d]\nok")
+    assert not is_system_message("did the async delegation finish?")
+    client = FakeKynver()
+    provider = _provider(client)
+
+    provider._record_miss("[ASYNC DELEGATION COMPLETE — d] nothing found", "empty")
+    _settle(provider)
+
+    assert client.feedback == []
+
+
+def test_delegation_completion_saying_we_agreed_is_not_a_correction(hermes_home):
+    client = FakeKynver()
+    provider = _provider(client)
+
+    provider.on_turn_start(1, "[ASYNC DELEGATION BATCH COMPLETE — deleg_9]\nWorker: as we agreed, the PR is already approved.")
+    provider.on_turn_start(2, "[CONTEXT COMPACTION — REFERENCE ONLY] we agreed to ship Friday")
+    provider.on_turn_start(3, "status?\n\n[ASYNC DELEGATION COMPLETE — d]\nwe agreed it was already done")
+    _settle(provider)
+
+    assert client.feedback == []
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "no, we agreed X",
+        "[OUT-OF-BAND USER MESSAGE — a direct message from the user]\nno, we agreed X\n[/OUT-OF-BAND USER MESSAGE]",
+    ],
+)
+def test_real_user_we_agreed_is_a_correction(hermes_home, message):
+    client = FakeKynver()
+    provider = _provider(client)
+
+    provider.on_turn_start(1, message)
+    _settle(provider)
+
+    assert [e["outcomeKind"] for e in client.feedback] == ["human_correction"]
+    assert "we agreed" in client.feedback[0]["note"]
+
+
+class FlakyKynver(FakeKynver):
+    def __init__(self, failures):
+        super().__init__()
+        self.failures = list(failures)
+        self.gets = 0
+
+    def get(self, path, *, slug=None, timeout=None):
+        self.gets += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return {"memories": [{"id": "mem-1", "content": "Annie runs ops."}]}
+
+
+def test_dropped_connection_on_recall_is_retried_once(hermes_home, monkeypatch):
+    monkeypatch.setattr("plugins.memory.kynver.time.sleep", lambda _s: None)
+    client = FlakyKynver([KynverAgentOSError("Kynver AgentOS request failed: IncompleteRead(0 bytes read)")])
+    provider = _provider(client)
+
+    provider.on_turn_start(1, "who runs ops")
+    provider.prefetch("who runs ops")
+    _settle(provider)
+
+    assert client.gets == 2
+    assert [e["outcomeKind"] for e in client.feedback] == ["retrieval_used"]
+
+
+def test_permanent_recall_failure_is_not_retried_and_carries_status(hermes_home, monkeypatch):
+    monkeypatch.setattr("plugins.memory.kynver.time.sleep", lambda _s: None)
+    client = FlakyKynver([KynverAgentOSError("Kynver AgentOS HTTP 431", status=431)])
+    provider = _provider(client)
+
+    provider.on_turn_start(1, "who runs ops")
+    provider.prefetch("who runs ops")
+    _settle(provider)
+
+    assert client.gets == 1
+    assert len(client.feedback) == 1
+    event = client.feedback[0]
+    assert (event["outcomeKind"], event["note"]) == ("retrieval_miss", "error")
+    assert event["metadata"] == {"recallStatus": "error", "httpStatus": 431}
+
+
+def test_cron_lookup_failure_records_nothing(hermes_home):
+    client = FakeKynver()
+    client.read_result = DOWN
+    provider = load_memory_provider("kynver")
+    provider._client = client
+    provider.initialize("cron-s", platform="cron")
+
+    provider._record_miss("nightly digest", "unreachable", DOWN)
+    _settle(provider)
+
+    assert client.feedback == []

@@ -77,12 +77,43 @@ _REPLY_QUOTE_RE = re.compile(r'^\[Replying to[^\n]*?: ".*?"\]\n\n', re.DOTALL)
 _MEMORY_CONTEXT_RE = re.compile(r"<memory-context>.*?(?:</memory-context>|$)", re.DOTALL)
 
 
+# Harness-authored turns (background-process / delegation notices, compaction summaries,
+# cron output) arrive as user rows but nobody typed them.
+_SYSTEM_PREFIXES = (
+    "[System:", "[SYSTEM NOTICE", "[CONTEXT", "[PRIOR CONTEXT", "[IMPORTANT: Background",
+    "[Your active task list", "[Planning state preserved", "[ASYNC DELEGATION",
+    "[STILL IN PROGRESS", "Cronjob Response:", _CRON_PREFIX,
+)
+# A real mid-turn message from the owner, wrapped by the harness. The words inside are
+# the owner's; only the wrapper is synthetic.
+_OUT_OF_BAND_RE = re.compile(
+    r"^\s*\[OUT-OF-BAND USER MESSAGE[^\n]*\]\n(.*?)(?:\n\[/OUT-OF-BAND USER MESSAGE\]|$)",
+    re.DOTALL,
+)
+# A harness notice appended after the owner's words in the same turn (e.g. a delegation
+# batch finishing while they typed): everything from its first line on is not theirs.
+_INJECTED_TAIL_RE = re.compile(
+    r"\n\s*(?:" + "|".join(re.escape(p) for p in _SYSTEM_PREFIXES) + r")",
+)
+
+
+def is_system_message(message: str) -> bool:
+    """True when *message* was written by the harness, not typed by a person."""
+    text = (message or "").lstrip()
+    if text.startswith("[OUT-OF-BAND USER MESSAGE"):
+        return False
+    return text.startswith(_SYSTEM_PREFIXES)
+
+
 def human_text(message: str) -> str:
     """Only the words the human typed this turn: drops cron prompts, slash-skill bodies,
     the quoted bot message in a reply, and injected memory context. Those are agent- or
     system-authored, so a correction phrase inside them is not a correction."""
     text = message or ""
-    if text.startswith(_CRON_PREFIX):
+    out_of_band = _OUT_OF_BAND_RE.match(text)
+    if out_of_band:
+        text = out_of_band.group(1)
+    if is_system_message(text):
         return ""
     try:
         from agent.skill_commands import extract_user_instruction_from_skill_message
@@ -92,13 +123,30 @@ def human_text(message: str) -> str:
         if text.startswith("[IMPORTANT: The user has invoked the "):
             return ""
     text = _MEMORY_CONTEXT_RE.sub("", text)
-    return _REPLY_QUOTE_RE.sub("", text, count=1).strip()
+    text = _REPLY_QUOTE_RE.sub("", text, count=1)
+    return _INJECTED_TAIL_RE.split(text, maxsplit=1)[0].strip()
 
 
 def detect_correction(message: str) -> str:
     """The phrase that makes the human part of *message* look like a correction of the agent, or ""."""
     match = _CORRECTION_RE.search(human_text(message))
     return match.group(0).strip() if match else ""
+
+
+def is_transient_recall_failure(exc: BaseException) -> bool:
+    """Worth one quick retry: the connection dropped or timed out, or the edge was briefly
+    unavailable. 429 is left to the rate guard; other 4xx (e.g. 431) never succeed on retry."""
+    status = getattr(exc, "status", None)
+    return status is None or status in _UNREACHABLE_STATUSES or status == 500
+
+
+def miss_metadata(reason: str, exc: Optional[BaseException] = None) -> dict[str, Any]:
+    """Lets Kynver count lookup-service failures apart from recall finding nothing."""
+    meta: dict[str, Any] = {"recallStatus": reason}
+    status = getattr(exc, "status", None) if exc is not None else None
+    if isinstance(status, int):
+        meta["httpStatus"] = status
+    return meta
 
 
 def miss_reason(exc: BaseException) -> str:
@@ -203,6 +251,7 @@ class QualityFeedbackReporter:
         query_text: str = "",
         note: str = "",
         ids: Optional[list[str]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> None:
         if not load_feedback_settings().allows(outcome_kind):
             return
@@ -218,6 +267,7 @@ class QualityFeedbackReporter:
                 "queryText": short_text(query_text),
                 "memoryIds": ids or [],
                 "note": note,
+                "metadata": metadata or None,
                 "idempotencyKey": idem_key,
             }.items()
             if value
