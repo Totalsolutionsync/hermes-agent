@@ -7,7 +7,9 @@ either rendered in full or left out; its body is never shortened to make it fit.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
+from datetime import datetime, timezone, UTC
 from typing import Any, Iterable
 
 
@@ -16,6 +18,16 @@ DEFAULT_SEARCH_TOKEN_BUDGET = 4_000
 DEFAULT_RELEVANCE_SCORE_FLOOR = 0.01
 DEFAULT_MAX_INDEX_ITEMS = 8
 DEFAULT_STANDING_RULES_TOKEN_BUDGET = 1_500
+# Block diet (memory-recall-block-diet-1111): a note longer than this goes in the INDEX as a handle unless it is the
+# top hit with a strong score; a snapshot older than SNAPSHOT_MAX_AGE_HOURS is index-only with its age.
+DEFAULT_LONG_NOTE_CHARS = 1_200
+DEFAULT_LONG_NOTE_STRONG_SCORE = 0.5
+DEFAULT_SNAPSHOT_MAX_AGE_HOURS = 12
+INDEX_TITLE_CHARS = 140
+AMBIENT_HEADER = (
+    "## Kynver AgentOS Context\n"
+    "Recalled memory. Notes marked unverified or flagged are leads to check, not facts."
+)
 
 
 @dataclass(frozen=True)
@@ -141,21 +153,121 @@ def relevant_items(items: Iterable[dict[str, Any]], score_floor: float) -> list[
     return selected
 
 
+def first_sentence(text: str, limit: int = INDEX_TITLE_CHARS) -> str:
+    """The note's first sentence (or its first `limit` chars at a word boundary): a handle, never the rule body."""
+    flat = " ".join(str(text or "").split())
+    match = re.match(r"(.+?[.!?])(?:\s|$)", flat)
+    head = match.group(1) if match else flat
+    if len(head) <= limit:
+        return head
+    cut = head[:limit].rsplit(" ", 1)[0]
+    return f"{cut}…"
+
+
 def _title(item: dict[str, Any]) -> str:
     for key in ("title", "summary"):
         value = item.get(key)
         if value:
             return " ".join(str(value).split())
-    return ""
+    return first_sentence(item_text(item))
 
 
 def _index_entry(item: dict[str, Any]) -> dict[str, str]:
     key = item_key(item) or "unknown"
-    return {
+    entry = {
         "key": key,
         "title": _title(item),
         "expand": f'kynver_memory_search(key="{key}")',
     }
+    why = item.get("_indexReason")
+    if why:
+        entry["why"] = str(why)
+    return entry
+
+
+# ─── Ambient plan: gate, long-note handles, snapshot age ─────────────────────
+
+_SNAPSHOT_KEY = re.compile(r"handoff|snapshot|live-work|state-of-play|status-now", re.IGNORECASE)
+
+
+def _metadata(item: dict[str, Any]) -> dict[str, Any]:
+    meta = item.get("metadata")
+    return meta if isinstance(meta, dict) else {}
+
+
+def is_snapshot(item: dict[str, Any]) -> bool:
+    """A state snapshot (handoff / live work / volatile state): true when written, history hours later."""
+    meta = _metadata(item)
+    if meta.get("volatile") is True or meta.get("memoryType") == "active_state" or item.get("volatile") is True:
+        return True
+    return bool(_SNAPSHOT_KEY.search(item_key(item)))
+
+
+def item_age_hours(item: dict[str, Any], now: datetime) -> float | None:
+    for key in ("updatedAt", "createdAt", "occurredAt", "date"):
+        raw = item.get(key) or _metadata(item).get(key)
+        if not raw:
+            continue
+        try:
+            when = datetime.fromisoformat(str(raw).replace("Z", "+00:00").replace(" ", "T"))
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        return max(0.0, (now - when).total_seconds() / 3600)
+    return None
+
+
+def plan_ambient_items(
+    items: Iterable[dict[str, Any]],
+    *,
+    gate: float,
+    now: datetime | None = None,
+    long_note_chars: int = DEFAULT_LONG_NOTE_CHARS,
+    strong_score: float = DEFAULT_LONG_NOTE_STRONG_SCORE,
+    snapshot_max_age_hours: float = DEFAULT_SNAPSHOT_MAX_AGE_HOURS,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split ranked recall hits into (rendered whole, INDEX-only handles) for the ambient block.
+
+    Below `gate` a note is dropped (a query-matched note always passes). A note longer than `long_note_chars` is
+    rendered whole only as the top hit with a score of `strong_score` or more; otherwise it is an INDEX handle
+    (title or first sentence + kynver_memory_search(key=...)), never cut mid-text. A snapshot older than
+    `snapshot_max_age_hours` is an INDEX handle with its age. Explicit search is unaffected.
+    """
+    now = now or datetime.now(UTC)
+    whole: list[dict[str, Any]] = []
+    index: list[dict[str, Any]] = []
+    rank = 0
+    for item in relevant_items(items, gate):
+        text = display_text(item)
+        if not text:
+            continue
+        score = relevance_score(item) or 0.0
+        age = item_age_hours(item, now) if is_snapshot(item) else None
+        if age is not None and age > snapshot_max_age_hours:
+            index.append({**item, "_indexReason": f"snapshot from {int(age)} h ago"})
+        elif len(text) > long_note_chars and not (rank == 0 and score >= strong_score):
+            index.append({**item, "_indexReason": f"long note, {len(text):,} chars"})
+        else:
+            whole.append(item)
+        rank += 1
+    return whole, index
+
+
+# A message made only of acknowledgement words needs no recalled notes (11 Nov: "Yes go ahead" got a full block).
+_ACK_WORDS = frozenset(
+    """yes yep yeah yup ok okay k sure fine great good perfect nice cool awesome thanks thank you ty thx please
+    go ahead do it that this both all to the one first second third option approve approved agreed agree right correct
+    exactly sounds looks works work makes sense got i see continue keep going next ship lol no not yet done forge
+    morning night hi hello hey 1 2 3 4 a b c for me""".split()
+)
+
+
+def is_acknowledgement(text: str, max_words: int = 6) -> bool:
+    words = re.findall(r"[a-z0-9']+", str(text or "").lower())
+    if not words:
+        return bool(str(text or "").strip())  # emoji-only reply
+    return len(words) <= max_words and all(w.strip("'") in _ACK_WORDS for w in words)
 
 
 _UNTRUSTED_STATES = ("unverified", "stale_verification")
@@ -192,6 +304,10 @@ def staleness_flag(item: dict[str, Any]) -> str:
         return " (fixed limitation: history only, not a current blocker)"
     if status == "unverified":
         return " (unverified blocker with no linked fix: recheck before relying on it)"
+    slim_note = item.get("note")
+    if isinstance(slim_note, str) and slim_note.strip() and not replaced:
+        # Slim (`view=notes`) search items carry the server's banner as a short `note`.
+        return f" ({slim_note.strip()})"
     if str(item.get("verificationState") or "") not in _UNTRUSTED_STATES:
         return ""
     when = str(item.get("updatedAt") or item.get("createdAt") or "")[:10]
@@ -222,8 +338,12 @@ def fit_whole_items(
     token_budget: int,
     max_index_items: int,
     header: str = "## Kynver AgentOS Context\nAuthoritative runtime memory for Hermes Forge.",
+    index_items: Iterable[dict[str, Any]] = (),
 ) -> WholeItemFit:
-    """Render ranked items whole; skip an item when its complete line will not fit."""
+    """Render ranked items whole; skip an item when its complete line will not fit.
+
+    `index_items` (from plan_ambient_items) go to the INDEX first, as handles, ahead of items that did not fit.
+    """
     included: list[dict[str, Any]] = []
     omitted_items: list[dict[str, Any]] = []
     lines = [header]
@@ -245,7 +365,7 @@ def fit_whole_items(
         else:
             omitted_items.append(item)
 
-    candidate_index = [_index_entry(item) for item in omitted_items[:max_index_items]]
+    candidate_index = [_index_entry(item) for item in [*index_items, *omitted_items][:max_index_items]]
     omitted: list[dict[str, str]] = []
     if candidate_index:
         index_lines = ["", "## INDEX — full memories available on demand"]
@@ -264,7 +384,8 @@ def fit_whole_items(
             used += cost
         for row in candidate_index:
             title = f" — {row['title']}" if row["title"] else ""
-            line = f"- `{row['key']}`{title}; expand with `{row['expand']}`"
+            why = f" ({row['why']})" if row.get("why") else ""
+            line = f"- `{row['key']}`{title}{why}; expand with `{row['expand']}`"
             cost = estimate_tokens("\n" + line)
             if used + cost > token_budget:
                 break

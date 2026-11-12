@@ -239,7 +239,8 @@ def test_explicit_memory_search_request_contract_preserves_ambient_prefetch(k):
 
     client = FakeClient()
     provider = KynverMemoryProvider(client=client)
-    path = f"/memory?q=invoice+history&k={k}&purpose=explicit_recall&view=full&surface=operator"
+    # Block diet (12 Nov 2026): a question gets the slim notes view and the thin-answer rescue; prefetch is unchanged.
+    path = f"/memory?q=invoice+history&k={k}&purpose=explicit_recall&view=notes&rescue=thin&surface=operator"
     client.responses[("GET", path)] = {"items": [{"content": "Invoice match"}]}
 
     result = json.loads(
