@@ -1832,6 +1832,12 @@ def register(ctx) -> None:
         register_model_route_guard(ctx)
     except Exception:
         logger.debug("Kynver /model route guard not registered", exc_info=True)
+    try:
+        # Notice cap, compact to-dos, summary budget + open-asks ledger (forge-compaction-thrash-fix-1111).
+        from .context_diet import apply_context_diet
+        apply_context_diet(ctx)
+    except Exception:
+        logger.warning("Kynver context diet not applied", exc_info=True)
     if agentos_enabled() and kynver_operating_tools_enabled():
         logger.info(
             "Kynver operating tools enabled (default-on when AgentOS credentials are set; "
