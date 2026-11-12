@@ -791,14 +791,22 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 return a
         return None
 
-    async def _self_post_api_server(self, adapter, synth_text: str, raw_sid: str, evt: dict) -> bool:
+    async def _self_post_api_server(self, adapter, synth_text: str, raw_sid: str, evt: dict, *,
+                                    raise_not_accepted: bool = False) -> bool:
         """Deliver to a non-push (api_server) session by raw session id.
 
         Async-delegation completions are persisted as a durable delivery row — after the parent
         turn's event.complete the CLIENT owns the next turn on this stateless surface, so never
         self-post them as a new role=user prompt. Other watch events wake the session via self-post.
+
+        A parent session mid-turn refuses that row (its turn lease fences transcript writes). That is
+        "not yet", not a failed delivery: durable callers (``raise_not_accepted``) get a transient
+        ``WakeNotAccepted`` so the claim is DEFERRED (attempt refunded) and retried after the turn,
+        instead of RELEASED, which spent one of the 8 attempts per busy moment and dropped the
+        worker's result on a busy chat.
         """
-        from gateway.wake import deliver_wake, persist_delegation_delivery
+        from gateway.wake import WakeNotAccepted, deliver_wake, persist_delegation_delivery
+        from hermes_state_errors import SessionTurnLeaseLostError
         scope = contextlib.nullcontext()
         if evt.get("type") == "async_delegation":
             info = "Async delegation completion — persisting delivery row for api_server session %s (no wake turn)"
@@ -826,6 +834,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             async with scope:
                 await deliver()
             return True
+        except SessionTurnLeaseLostError as e:
+            if evt.get("type") != "async_delegation":
+                logger.warning(fail, raw_sid, e)
+                return False
+            logger.info("Async delegation result for session %s waits for the parent turn to end "
+                        "(turn lease held); kept pending, retried after it", raw_sid)
+            if raise_not_accepted:
+                raise WakeNotAccepted(str(e), reason="turn_lease_busy") from e
+            return False
         except Exception as e:
             logger.warning(fail, raw_sid, e)
             return False
@@ -925,7 +942,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if raw_sid:
                 adapter = self.adapters.get(Platform.API_SERVER)
                 if adapter is not None and not adapter_supports_push(adapter):
-                    return await self._self_post_api_server(adapter, synth_text, raw_sid, evt)
+                    return await self._self_post_api_server(adapter, synth_text, raw_sid, evt,
+                                                            raise_not_accepted=raise_not_accepted)
                 logger.debug(
                     "Deferring watch notification for raw session %s: no api_server adapter to self-post through",
                     raw_sid,
@@ -948,7 +966,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # Non-push adapter (api_server): its chat_id IS the raw session id, so handle_message would
             # key the wake under a build_session_key() that never matches — self-post instead.
             raw_sid = str(evt.get("origin_session_id") or "").strip() or str(source.chat_id or "")
-            return await self._self_post_api_server(adapter, synth_text, raw_sid, evt)
+            return await self._self_post_api_server(adapter, synth_text, raw_sid, evt,
+                                                    raise_not_accepted=raise_not_accepted)
         try:
             synth_text = _mark_internal_notification(synth_text)
             metadata = _watch_notification_metadata(evt, source)
