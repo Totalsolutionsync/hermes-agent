@@ -204,8 +204,10 @@ def is_snapshot(item: dict[str, Any]) -> bool:
 
 
 def item_age_hours(item: dict[str, Any], now: datetime) -> float | None:
-    for key in ("updatedAt", "createdAt", "occurredAt", "date"):
-        raw = item.get(key) or _metadata(item).get(key)
+    meta = _metadata(item)
+    write_ops = meta.get("writeOps") if isinstance(meta.get("writeOps"), dict) else {}
+    # Kynver search hits carry no row timestamps; the write time is metadata.writeOps.at / occurredAt.
+    for raw in (item.get("updatedAt"), item.get("createdAt"), item.get("date"), write_ops.get("at"), meta.get("occurredAt")):
         if not raw:
             continue
         try:

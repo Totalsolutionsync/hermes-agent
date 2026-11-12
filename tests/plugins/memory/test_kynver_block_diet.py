@@ -110,3 +110,13 @@ def test_acknowledgements_get_no_block_but_questions_do():
         "what runs on Forge's own box",
     ]:
         assert not is_acknowledgement(text), text
+
+
+def test_snapshot_age_comes_from_the_hit_metadata_write_time():
+    """Kynver search hits have no createdAt; the write time is metadata.writeOps.at (or occurredAt)."""
+    made = (NOW - timedelta(hours=20)).isoformat()
+    snap = _item("forge-handoff-x", "Handoff.", 0.9, metadata={"volatile": True, "writeOps": {"at": made}})
+    whole, index = plan_ambient_items([snap], gate=0.01, now=NOW)
+    assert whole == [] and index[0]["_indexReason"] == "snapshot from 20 h ago"
+    occurred = _item("worker:y", "Running.", 0.9, metadata={"memoryType": "active_state", "occurredAt": made})
+    assert plan_ambient_items([occurred], gate=0.01, now=NOW)[0] == []
