@@ -48,10 +48,13 @@ from .contract import (
 from .source_id import agent_display_name, context_tag, resolve_source_id
 from .compaction_flush import CompactionFactFlusher, flush_enabled
 from .context import (
+    AMBIENT_HEADER,
     fit_whole_items,
+    is_acknowledgement,
     item_fingerprint,
     item_key,
     load_context_settings,
+    plan_ambient_items,
     relevant_items,
 )
 from .pre_transition import TODO_TOOL_NAMES, normalize_hermes_status
@@ -713,6 +716,9 @@ class KynverMemoryProvider(MemoryProvider):
         if self._memory_disabled or not (query or "").strip():
             return ""
         query = query.strip()
+        # "yes", "thanks", "option 2": nothing to recall (block diet, 12 Nov 2026). Standing rules are not gated.
+        if is_acknowledgement(query):
+            return ""
         guard = self._prefetch_guard
         payload = guard.fresh(query)
         note = ""
@@ -761,10 +767,14 @@ class KynverMemoryProvider(MemoryProvider):
                 item for item in candidates
                 if not item_key(item) or seen.get(item_key(item)) != item_fingerprint(item)
             ]
+            # Long notes and old snapshots become INDEX handles (block diet, memory-recall-block-diet-1111).
+            whole, handles = plan_ambient_items(changed[:DEFAULT_SEARCH_LIMIT], gate=settings.relevance_score_floor)
             fitted = fit_whole_items(
-                changed[:DEFAULT_SEARCH_LIMIT],
+                whole,
                 token_budget=settings.prefetch_token_budget,
                 max_index_items=settings.max_index_items,
+                header=AMBIENT_HEADER,
+                index_items=handles,
             )
             shown_keys = {
                 *(item_key(item) for item in fitted.included),
@@ -1417,7 +1427,9 @@ class KynverMemoryProvider(MemoryProvider):
                     q=query or key,
                     k=1 if key else k,
                     purpose="explicit_recall",
-                    view="full",
+                    # Slim notes for a question (17 KB -> ~3.7 KB a call, #5514); a key lookup keeps the full row.
+                    # rescue=thin: Kynver fills a thin answer (under 3 notes) from reranker-judged notes (#5581).
+                    **({"view": "full"} if key else {"view": "notes", "rescue": "thin"}),
                     surface="operator",
                     **({"key": key} if key else {}),
                 ),
@@ -1847,6 +1859,12 @@ def register(ctx) -> None:
         register_model_route_guard(ctx)
     except Exception:
         logger.debug("Kynver /model route guard not registered", exc_info=True)
+    try:
+        # Notice cap, compact to-dos, summary budget + open-asks ledger (forge-compaction-thrash-fix-1111).
+        from .context_diet import apply_context_diet
+        apply_context_diet(ctx)
+    except Exception:
+        logger.warning("Kynver context diet not applied", exc_info=True)
     if agentos_enabled() and kynver_operating_tools_enabled():
         logger.info(
             "Kynver operating tools enabled (default-on when AgentOS credentials are set; "
