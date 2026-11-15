@@ -333,3 +333,26 @@ def test_no_pre_call_guard_adds_kynver_round_trips(monkeypatch):
     monkeypatch.setenv("KYNVER_OPERATING_TOOLS", "true")
     operating_hooks.register_operating_hooks(ctx)
     assert registered == []
+
+
+# ---- todo-leftovers-ops-1112c: a cron reading its OWN empty Inbox must be told it is not Will's list ----
+def test_cron_reading_its_own_empty_inbox_gets_a_warning():
+    kynver = Kynver()
+    cron = store(kynver, "cron-run-2", label="Hermes cron · Progress driver", actor_source="hermes-cron")
+    out = call(cron)
+    assert out["todos"] == []
+    warning = out["sync"]["warning"]
+    assert "empty" in warning and "not Will's list" in warning and "plan=" in warning
+
+
+def test_no_warning_for_a_chat_or_once_the_cron_has_items_or_adopted_a_list():
+    kynver = Kynver()
+    assert "warning" not in call(store(kynver, "chatZ", label="Telegram · Will H"))["sync"]  # a chat's empty Inbox is normal
+    cron = store(kynver, "cron-run-3", label="Hermes cron · x", actor_source="hermes-cron")
+    call(cron, todos=[{"id": "a", "content": "own item", "status": "pending"}])
+    assert "warning" not in call(cron)["sync"]  # it has its own items now
+    chat = store(kynver, "chatA", label="Telegram · Will H")
+    call(chat, todos=WORKERS)
+    cron2 = store(kynver, "cron-run-4", label="Hermes cron · y", actor_source="hermes-cron",
+                  scope_for_session=lambda sid: {"20260926_101500_abcd": "chatA"}.get(sid))
+    assert "warning" not in call(cron2, plan="session:20260926_101500_abcd")["sync"]

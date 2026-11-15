@@ -368,6 +368,13 @@ class KynverTodoStore(BaseTodoStore):
             sync["errors"] = view.errors
         if view.omitted:
             sync["omitted_history"] = view.omitted
+        if self._actor_source == "hermes-cron" and not items and (not view.plan or view.plan.get("inbox")):
+            # forge-checkin-fix-followups-1111 (2): a cron's list is its own session's Inbox, not Will's list. The 1:02 pm
+            # progress driver read it, saw nothing and told Will "the todo list is empty" every run for 4 days.
+            sync["warning"] = (
+                "This list is empty because it is THIS cron run's own Inbox, not Will's list. Do not report "
+                "'no to-dos' from it: read the shared list with plan=<plan id or session:<chat session id>>."
+            )
         self._sync = sync
         return items
 
