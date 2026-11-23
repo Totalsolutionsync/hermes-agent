@@ -34,10 +34,10 @@ from gateway.platforms.api_server import (
     _derive_chat_session_id,
     _redact_api_error_text,
     _request_agent_overrides,
-    _request_relay_metadata,
     cors_middleware,
     security_headers_middleware,
 )
+from gateway.platforms.api_server_request_options import _request_relay_metadata
 
 
 # ---------------------------------------------------------------------------

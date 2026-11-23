@@ -17,6 +17,7 @@ from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
 from agent.i18n import t
+from gateway.turn_origin import declared_turn_origin, turn_origin_body, turn_origin_headers
 
 try:
     from aiohttp import web
@@ -876,7 +877,7 @@ class OpenAICompatRoutesMixin:
             body = await request.json()
         except Exception:
             return _error_response("Invalid JSON in request body", 400)
-        from gateway.platforms.api_server import _request_relay_metadata
+        from gateway.platforms.api_server_request_options import _request_relay_metadata
         relay_metadata = _request_relay_metadata(body)
         messages = body.get("messages")
         if not messages or not isinstance(messages, list):
@@ -963,6 +964,9 @@ class OpenAICompatRoutesMixin:
         # above still applies; it grants no internal ingress or control authority.
         if provided_session_id and body.get("hermes_notification_category") == "diagnostic":
             run_kwargs["notification_category"] = "diagnostic"
+        # Same trust edge: only an authenticated explicit-session caller (Hermes' own wake self-post)
+        # can declare a turn machine-started. It classifies the reply for routing and grants nothing.
+        run_kwargs.update(declared_turn_origin(body, bool(provided_session_id)))
         if stream:
             _stream_q = ThreadSafeAsyncQueue()
             # tool_call_ids with an emitted "running": a "completed" without one (internal/
@@ -1012,7 +1016,7 @@ class OpenAICompatRoutesMixin:
         outcome, err = await self._run_idempotent(
             request, body, _compute_completion, log_label="chat completions",
             fingerprint_keys=["model", "provider", "model_options", "messages", "tools", "tool_choice", "stream",
-                              "hermes_notification_category"],
+                              "hermes_notification_category", "hermes_turn_origin"],
             route="chat_completions",
         )
         if err is not None:
@@ -1031,6 +1035,7 @@ class OpenAICompatRoutesMixin:
         response_headers = {"X-Hermes-Session-Id": (provided_session_id or result.get("session_id", session_id))}
         if gateway_session_key:
             response_headers["X-Hermes-Session-Key"] = gateway_session_key
+        response_headers.update(turn_origin_headers(result))
         # Hard fail (no usable text AND a real failure) -> 502 OpenAI error envelope so SDK
         # clients raise instead of rendering the failure string as message.content.
         if not final_response and (is_failed or is_partial):
@@ -1053,10 +1058,11 @@ class OpenAICompatRoutesMixin:
         reasoning_text = _turn_reasoning_text(history, user_message, result)
         if reasoning_text and not presentation_muted:
             response_data["choices"][0]["message"]["reasoning_content"] = reasoning_text
+        response_data.update(turn_origin_body(result))
         if is_partial or is_failed or not completed:
-            response_data["hermes"] = _hermes_extras(
+            response_data["hermes"] = {**response_data.get("hermes", {}), **_hermes_extras(
                 completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
-                budget_exhausted=budget_exhausted)
+                budget_exhausted=budget_exhausted)}
             response_headers["X-Hermes-Completed"] = "false"
             response_headers["X-Hermes-Partial"] = "true" if is_partial else "false"
             if err_msg and not presentation_muted:

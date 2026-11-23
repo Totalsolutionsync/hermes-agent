@@ -15,6 +15,8 @@ import asyncio
 import logging
 from typing import Any, Optional
 
+from gateway.turn_origin import TURN_ORIGIN_BODY_FIELD, TURN_ORIGIN_SYSTEM_NOTICE
+
 logger = logging.getLogger(__name__)
 
 # A wake self-post runs the whole agent turn synchronously (stream=false); generous ceiling so long
@@ -147,7 +149,8 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
             except RuntimeStoreError as exc:
                 raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
         synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
-                                   metadata={"notification_category": notification_category})
+                                   metadata={"notification_category": notification_category,
+                                             "turn_origin": TURN_ORIGIN_SYSTEM_NOTICE})
         await admit_internal_event(adapter, synth_event)
         return
     if not session_id:
@@ -170,7 +173,7 @@ def _delegation_display_metadata(evt: dict) -> dict:
     task_count = len(results) or 1
     completed_count = sum(1 for r in results if r.get("status") in {"completed", "success"})
     failed_count = sum(1 for r in results if r.get("status") in {"failed", "error"})
-    metadata = {"delegation_id": str(evt.get("delegation_id") or ""), "task_count": task_count,
+    metadata = {"turn_origin": TURN_ORIGIN_SYSTEM_NOTICE, "delegation_id": str(evt.get("delegation_id") or ""), "task_count": task_count,
                 "completed_count": completed_count or task_count - failed_count,
                 "failed_count": failed_count}
     if evt.get("task_failure_notice"):
@@ -250,7 +253,7 @@ async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str
                 f"wake self-post for served profile {profile!r} requires in-process session "
                 "delivery; refusing to self-post as the default profile")
         await in_process(session_id=session_id, text=text, profile=str(profile),
-                         notification_category=notification_category)
+                         notification_category=notification_category, turn_origin=TURN_ORIGIN_SYSTEM_NOTICE)
         return
     import aiohttp
     host = str(getattr(adapter, "_host", "") or "127.0.0.1")
@@ -267,7 +270,8 @@ async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str
     url = f"http://{host}:{port}/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "X-Hermes-Session-Id": session_id}
     payload = {"model": str(getattr(adapter, "_model_name", "") or "hermes-agent"),
-               "messages": [{"role": "user", "content": text}], "stream": False}
+               "messages": [{"role": "user", "content": text}], "stream": False,
+               TURN_ORIGIN_BODY_FIELD: TURN_ORIGIN_SYSTEM_NOTICE}
     if notification_category == "diagnostic":
         payload["hermes_notification_category"] = "diagnostic"
     last_err: Optional[BaseException] = None
