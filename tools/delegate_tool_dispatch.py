@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
 from tools.async_delegation import _new_delegation_id, record_unit_child
 from tools.delegate_tool_child_run import _attach_child, _detach_child, _fabricated_entry, _signal_child_stop
+from tools.delegate_tool_queue_control import discard, register_unit
 from tools.delegate_tool_progress import (
     SUBAGENT_FAILURE_STATUSES, _print_completion_line, _quiet, describe_subagent_failure, format_batch_tag,
 )
@@ -63,7 +64,12 @@ class _Batch:
 
     def run_child(self, i: int, task: dict[str, Any], child: Any) -> dict[str, Any]:
         from tools.delegate_tool import _run_single_child
-        return _run_single_child(task_index=i, goal=task["goal"], child=child, parent_agent=self.parent_agent, **self.owner_kwargs())
+        from tools.delegate_tool_queue_control import cancelled_entry, claim_start
+        # A child that waited in the queue starts with its edited brief and any steer notes on top, or not at all.
+        runnable, goal_or_reason = claim_start(child, task["goal"])
+        if not runnable:
+            return cancelled_entry(i, child, goal_or_reason)
+        return _run_single_child(task_index=i, goal=goal_or_reason, child=child, parent_agent=self.parent_agent, **self.owner_kwargs())
 
 
 def _announce_batch(parent_agent, n_tasks: int, live_deleg_id: Optional[str]) -> None:
@@ -343,7 +349,9 @@ _BACKGROUND_NOTES = {
         "The background pool is full (delegation.max_concurrent_children busy), so this call is QUEUED: it starts "
         "automatically when a slot frees and its result re-enters the conversation as a new message like any other "
         "background result. Nothing is running in this turn — END YOUR TURN now with a one-line status; do not wait, "
-        "poll, or re-dispatch it. delegate_task(action='list') shows it with its queue position."
+        "poll, or re-dispatch it. While it waits, its subagent_ids already work: action='list' shows it with its "
+        "queue position, 'steer' saves a note that goes on top of its first prompt, 'edit' replaces its goal/context, "
+        "'stop' cancels it (it never starts; a cancelled completion is delivered)."
     ),
     "control_hint": (
         "While a child runs you can orchestrate it live with this same tool: delegate_task(action='list') to see live "
@@ -485,7 +493,11 @@ def _dispatch_background(batch: _Batch) -> str:
         # unsubmitted units must still receive parent stops while a fallback runs.
         for _, _, child in unit.children:
             _detach_child(parent_agent, child)
+        # Registered BEFORE admission: a unit promoted the instant it queues must already be claimable.
+        queued_ids = register_unit(unit_id, unit.children, parent_agent)
         dispatch = _dispatch_unit(unit, unit_id, slot_key, routing)
+        if not dispatch.get("queued"):
+            discard(queued_ids)
         if dispatch.get("status") == "dispatched":
             slot_key = slot_key or dispatch["delegation_id"]
             dispatched.append((unit, dispatch["delegation_id"], dispatch))

@@ -799,6 +799,8 @@ def _batch_crash(error: str, duration: float) -> dict[str, Any]:
 def _batch_status(combined: dict[str, Any]) -> str:
     """Batch status: completed unless every child errored/was interrupted."""
     child_results = combined.get("results") or []
+    if child_results and all(r.get("status") == "cancelled" for r in child_results):
+        return "cancelled"  # every child was stopped while queued (delegate_tool_queue_control): none ran
     ok = ("completed", "success")
     return "error" if child_results and all(r.get("status") not in ok for r in child_results) else "completed"
 
@@ -957,6 +959,38 @@ def _queue_position(delegation_id: str) -> int:
             if r["delegation_id"] == delegation_id:
                 return order.index(slot) + 1
     return 0
+
+
+def queue_position(delegation_id: str) -> int:
+    """Public: 1-based wait position of a queued unit (0 once it started or finished)."""
+    return _queue_position(delegation_id)
+
+
+def start_queued_now(delegation_id: str) -> bool:
+    """Start one queued unit regardless of capacity (``_force_start``): used when every child in it was cancelled
+    while queued, so its runner only skips them and delivers the ``cancelled`` completion at once instead of
+    waiting for a slot. True iff the unit was still queued."""
+    with _records_lock:
+        record = _records.get(delegation_id)
+        if record is None or record.get("status") not in _ACTIVE_STATES or not record.get("_queued"):
+            return False
+        record["_force_start"] = True
+    _promote_queued()
+    return True
+
+
+def update_queued_goal(delegation_id: str, task_index: int, goal: str) -> None:
+    """A queued child's goal was edited: relabel the unit record so its completion names the new goal."""
+    with _records_lock:
+        record = _records.get(delegation_id)
+        if record is None:
+            return
+        goals = record.get("goals")
+        if isinstance(goals, list) and 0 <= task_index < len(goals):
+            goals[task_index] = goal
+        indexes = record.get("task_indexes")
+        if isinstance(goals, list) and (indexes is None and len(goals) == 1 or indexes == [task_index]):
+            record["goal"] = goal
 
 
 def _submit_record(record: dict[str, Any]) -> None:
