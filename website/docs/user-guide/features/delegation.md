@@ -216,6 +216,23 @@ The dispatch handle lists each unit (`units[].delegation_id`, `group`, `task_ind
 
 Synchronous single-task delegation from an orchestrator runs directly without thread pool overhead.
 
+### Queued subagents (full background pool)
+
+When every `delegation.max_concurrent_children` slot is busy, a background call is **queued**: the dispatch
+handle carries `queued: true`, `queue_position` and the `subagent_ids` its children will run under (the same ids
+once they start). Until a slot frees, the parent can manage each queued child with the same tool:
+
+| Action | On a queued child |
+|---|---|
+| `action="list"` | listed with `status: "queued"`, `queue_position`, `goal`, `delegation_id`, `queued_at` and any saved steer notes |
+| `action="steer"` + `message` | the note is saved; when the child starts, all notes (in order) go at the top of its first prompt, marked as later parent instructions that override its brief |
+| `action="edit"` + `new_goal` and/or `new_context` | replaces the brief the child will start with (refused once it is running; use `steer` then) |
+| `action="stop"` | the child is removed and never starts; a completion with `status: "cancelled"` is delivered (at once when every child of its unit is cancelled, otherwise with its siblings' results) |
+
+Errors name the real state of an id: running (edit refused, use steer), finished at a given time, cancelled at a
+given time, or starting right now. Queued children are process-local like the rest of background delegation: a
+restart abandons them together with their saved notes.
+
 ### Durable background completions
 
 When a background delegation finishes, Hermes stores its completion event in

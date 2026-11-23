@@ -1,4 +1,5 @@
-"""Live-subagent registry + model-facing control plane (list/steer/stop) for delegate_task."""
+"""Live-subagent registry + model-facing control plane (list/steer/stop/edit) for delegate_task; queued children
+(pool full) are delegated to ``delegate_tool_queue_control``."""
 
 from __future__ import annotations
 
@@ -66,6 +67,7 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None) -> None:
         if not sid:
             return
         _recent_subagents[sid] = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id")}
+        _recent_subagents[sid]["finished_at"] = time.time()  # names the real state for a late control call
         while len(_recent_subagents) > _RECENT_SUBAGENTS_CAP:
             _recent_subagents.pop(next(iter(_recent_subagents)), None)
 
@@ -195,7 +197,7 @@ def _is_descendant_of(child_agent: Any, parent_agent: Any, max_hops: int = 8) ->
 
 # Model-facing control actions accepted by delegate_task(action=...).
 # "spawn" (or omitted) keeps the historical spawn semantics.
-_CONTROL_ACTIONS = frozenset({"list", "steer", "stop"})
+_CONTROL_ACTIONS = frozenset({"list", "steer", "stop", "edit"})
 
 def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> str:
     """Tip of a session id's compression lineage via the parent's live SessionDB (best-effort; input unchanged when
@@ -252,38 +254,53 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "accepting_steer": bool(r.get("accepting_steer", False)),
             "live_transcript": getattr(r.get("agent"), "_live_transcript_path", None),
         })
+    from tools.delegate_tool_queue_control import list_entries
+    queued = list_entries(parent_agent)
+    entries += queued
     payload: dict[str, Any] = {"action": "list", "count": len(entries), "subagents": entries}
+    if queued:
+        payload["queued_note"] = (
+            "status=queued children wait for a free pool slot and start automatically. Before they start: 'steer' "
+            "saves a note for the top of their first prompt, 'edit' replaces goal/context, 'stop' cancels them.")
     if not entries:
         payload["note"] = (
-            "No live subagents right now. Children that already finished "
+            "No live or queued subagents right now. Children that already finished "
             "have delivered (or will deliver) their results as normal "
             "completion messages — there is nothing to steer or stop."
         )
     return payload
 
-def _handle_control_action(action: str, subagent_id: Optional[str], message: Optional[str], parent_agent: Any) -> str:
-    """Synchronous control plane for delegate_task: list/steer/stop. Runs in-turn (never backgrounded) over the same
-    registry the TUI overlay drives, scoped so a conversation can only control its own spawn tree."""
+def _handle_control_action(
+    action: str, subagent_id: Optional[str], message: Optional[str], parent_agent: Any, *,
+    goal: Optional[str] = None, context: Optional[str] = None,
+) -> str:
+    """Synchronous control plane for delegate_task: list/steer/stop/edit. Runs in-turn (never backgrounded) over the
+    same registry the TUI overlay drives, scoped so a conversation can only control its own spawn tree. Queued
+    children (pool full) are handled by ``delegate_tool_queue_control`` before the live registry is consulted."""
     if action == "list":
         return json.dumps(_list_payload(parent_agent), ensure_ascii=False)
 
-    # steer / stop need a resolvable, owned target.
+    # steer / stop / edit need a resolvable, owned target.
     sid = (subagent_id or "").strip()
     if not sid:
         return tool_error(f"action='{action}' requires subagent_id (from the spawn dispatch response or action='list').")
+    from tools.delegate_tool_queue_control import handle as _handle_queued
+    queued_result = _handle_queued(action, sid, parent_agent, message=message, goal=goal, context=context)
+    if queued_result is not None:
+        return queued_result
     with _active_subagents_lock:
         record = _active_subagents.get(sid)
     if record is None or not _owns_subagent_record(record, parent_agent):
         return tool_error(
-            f"No live subagent '{sid}' in this conversation's spawn tree. It "
+            f"No live subagent '{sid}' (running or queued) in this conversation's spawn tree. It "
             "may have already finished (its result arrives as a normal "
-            "completion message). Use action='list' to see live children."
+            "completion message). Use action='list' to see live and queued children."
         )
     if action == "steer" and not (message or "").strip():
         return tool_error("action='steer' requires a non-empty 'message' describing the course correction.")
     outcome = _CONTROL_OUTCOMES.get(action)
     if outcome is None:
-        return tool_error(f"Unknown action '{action}'. Use spawn, list, steer, or stop.")
+        return tool_error(f"Unknown action '{action}'. Use spawn, list, steer, stop, or edit.")
     status, note, failure = outcome
     ok = interrupt_subagent(sid) if action == "stop" else steer_subagent(sid, message.strip())
     if ok:
