@@ -286,3 +286,19 @@ def test_marked_row_replays_cleanly_and_never_reaches_provider(tmp_path):
         assert user_row["display_kind"] == "internal_notification"
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("internal,expected", [(True, "system_notice"), (False, None)])
+async def test_user_row_carries_turn_origin_only_for_self_started_turns(monkeypatch, tmp_path, internal, expected):
+    """A mirror of the session routes the reply to a machine notice as a notice, never into the main chat."""
+    runner = _bootstrap(monkeypatch, tmp_path)
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "done", "messages": [{"role": "user", "content": "x"}], "tools": [],
+        "history_offset": 1, "last_prompt_tokens": 0})
+
+    await runner._handle_message_with_agent(
+        _event(internal=internal, text="[ASYNC DELEGATION BATCH COMPLETE]"), _source(), SESSION_KEY, 1)
+
+    metadata = runner._run_agent.call_args.kwargs.get("persist_user_display_metadata") or {}
+    assert metadata.get("turn_origin") == expected

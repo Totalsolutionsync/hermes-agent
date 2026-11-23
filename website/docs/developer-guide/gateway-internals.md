@@ -784,6 +784,23 @@ Plugins that load after the adapters connected (install/enable from the CLI, Des
 - **Scope limit** — handlers only. Tools and system-prompt sections of a late plugin wait for the next
   session (prompt-cache invariant); portable MCP servers wait for `mcp.reload`. Nothing un-wires on disable.
 
+## Turn origin: machine-started turns
+
+A client that mirrors a session's replies (the Kynver bridge) cannot tell a reply to a person's message
+from a reply to a notice Hermes injected itself (an async-delegation batch, a background-process notify, a
+cron / heartbeat / worker wake). `turn_origin: "system_notice"` marks the second kind
+(`gateway/turn_origin.py`):
+
+- **Persisted:** the turn's user row carries `display_metadata.turn_origin` — every `internal=True` event and
+  scheduled heartbeat (`turn_origin_metadata`), the wake self-post / in-process wake (`api_turn_v1.turn_origin`),
+  and async-delegation delivery rows.
+- **Wire:** the wake self-post sends `hermes_turn_origin` in the chat-completions body; the response echoes it as
+  `X-Hermes-Turn-Origin` and `hermes.turn_origin` (non-streaming). The field is honoured only with an explicit,
+  authenticated `X-Hermes-Session-Id`, is part of the idempotency fingerprint, and grants nothing: it only
+  classifies the turn for presentation routing.
+- **Absent means a person's turn.** Routing a system-notice reply (Updates, Failures, or Main only for
+  "ACTION NEEDED") is the mirroring client's job.
+
 ## Related Docs
 
 - [Session Storage](./session-storage.md)

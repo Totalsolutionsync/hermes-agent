@@ -12,6 +12,7 @@ from gateway.config import Platform
 from gateway.session_api import (bind_api_steps, restore_api_session, run_steps, run_steps_off_loop,
                                  telegram_continue_allowed)
 from gateway.session_results import admission_result
+from gateway.turn_origin import parse_turn_origin
 from hermes_state_runtime import RuntimeStoreError, admit_session_input, _json
 
 api_execution: ContextVar[dict | None] = ContextVar('api_execution', default=None)
@@ -58,10 +59,11 @@ def check_api_turn(authority, ref, payload):
         # 'browser_control' is accepted and ignored: admissions persisted while the removed
         # browser-extension control existed may carry it and must still recover.
         if (set(data) - {'history', 'settings', 'turn_author', 'media', 'run_owner_scope', 'browser_control',
-                         'relay_metadata', 'resume_unanswered'}
+                         'relay_metadata', 'resume_unanswered', 'turn_origin'}
                 or data.get('resume_unanswered', True) is not True
                 or not {'history', 'settings'} <= set(data)
                 or not isinstance(data.get('relay_metadata', {}), dict)
+                or ('turn_origin' in data and parse_turn_origin(data['turn_origin']) is None)
                 or (data['history'] is not None and not isinstance(data['history'], list))
                 or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))):
             raise RuntimeStoreError('invalid_params')
@@ -193,6 +195,10 @@ def admit_api_steps(adapter, **kwargs):
         # The request's Relay metadata rides the admission to the turn it describes (main passed it
         # to ``run_conversation``); it is client JSON, so it is part of the exact-retry identity.
         payload['api_turn_v1']['relay_metadata'] = kwargs['relay_metadata']
+    if kwargs.get('turn_origin'):
+        # A turn Hermes started itself (wake self-post): persisted on its user row so a mirror of the
+        # session routes the reply as a notice. Part of the exact-retry identity.
+        payload['api_turn_v1']['turn_origin'] = kwargs['turn_origin']
     request_id = kwargs.get('request_id') or kwargs.get('active_run_id') or uuid.uuid4().hex
     if not isinstance(kwargs['user_message'], list):
         return (yield from _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs))
@@ -447,6 +453,7 @@ def prepare_api_execution(authority, ref, payload):
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,
+            'turn_origin': data.get('turn_origin') if data else None,
             'resume_unanswered': bool(data and data.get('resume_unanswered'))}
 
 
