@@ -111,8 +111,9 @@ def list_entries(parent_agent: Any) -> list[dict[str, Any]]:
     from tools.delegate_tool_registry import _owns_subagent_record
     with _lock:
         entries = sorted(_queued.values(), key=lambda e: (e["queued_at"], e["task_index"]))
-        rows = [(e, [n["text"] for n in e["notes"]], e["task"].get("goal"), e["task"].get("context"))
-                for e in entries if _owns_subagent_record(e, parent_agent)]
+        rows = [(e, [n["text"] for n in e["notes"]], e["task"].get("goal"), e["task"].get("context")) for e in entries]
+    # Ownership may resolve session lineage through the SessionDB: never under the queue lock.
+    rows = [row for row in rows if _owns_subagent_record(row[0], parent_agent)]
     now = time.time()
     return [{
         "subagent_id": e["subagent_id"], "status": "queued", "queue_position": queue_position(e["delegation_id"]) or None,
@@ -158,20 +159,25 @@ def _state_error(action: str, sid: str, parent_agent: Any) -> Optional[str]:
     return None
 
 
-def _owned_entry_locked(sid: str, parent_agent: Any) -> Optional[dict[str, Any]]:
+def _owned_entry(sid: str, parent_agent: Any) -> Optional[dict[str, Any]]:
+    """The queued entry if this conversation owns it. Ownership may hit the SessionDB, so it is checked OUTSIDE the
+    lock; every mutation re-checks ``_queued.get(sid) is entry`` under the lock (a claim or stop in between wins)."""
     from tools.delegate_tool_registry import _owns_subagent_record
-    entry = _queued.get(sid)
+    with _lock:
+        entry = _queued.get(sid)
     return entry if entry is not None and _owns_subagent_record(entry, parent_agent) else None
 
 
 def _steer(sid: str, parent_agent: Any, *, message: Optional[str], **_: Any) -> Optional[dict[str, Any]]:
     text = (message or "").strip()
+    entry = _owned_entry(sid, parent_agent)
+    if entry is None:
+        return None
+    if not text:
+        return {"error": "action='steer' requires a non-empty 'message' describing the course correction."}
     with _lock:
-        entry = _owned_entry_locked(sid, parent_agent)
-        if entry is None:
+        if _queued.get(sid) is not entry:
             return None
-        if not text:
-            return {"error": "action='steer' requires a non-empty 'message' describing the course correction."}
         entry["notes"].append({"text": text, "at": time.time()})
         count = len(entry["notes"])
     return {"status": "queued_note_saved", "pending_steer_notes": count, "note": (
@@ -182,9 +188,11 @@ def _steer(sid: str, parent_agent: Any, *, message: Optional[str], **_: Any) -> 
 def _stop(sid: str, parent_agent: Any, **_: Any) -> Optional[dict[str, Any]]:
     from tools.async_delegation import start_queued_now
     reason = f"Cancelled by the parent at {_fmt_ts(time.time())} while queued; it never started."
+    entry = _owned_entry(sid, parent_agent)
+    if entry is None:
+        return None
     with _lock:
-        entry = _owned_entry_locked(sid, parent_agent)
-        if entry is None:
+        if _queued.get(sid) is not entry:
             return None
         _queued.pop(sid, None)
         _close_locked(sid, "cancelled", reason=reason)
@@ -203,18 +211,21 @@ def _edit(sid: str, parent_agent: Any, *, goal: Optional[str], context: Optional
     from tools.async_delegation import update_queued_goal
     new_goal = goal.strip() if isinstance(goal, str) and goal.strip() else None
     new_context = context if isinstance(context, str) and context.strip() else None
+    entry = _owned_entry(sid, parent_agent)
+    if entry is None:
+        return None
+    if new_goal is None and new_context is None:
+        return {"error": "action='edit' needs 'new_goal' and/or 'new_context' (each replaces the old one in full)."}
+    child, task = entry["agent"], entry["task"]
+    # Built outside the lock (it reads the workspace's AGENTS.md); applied below only if still queued.
+    prompt = _rebuilt_prompt(child, new_goal or str(task.get("goal") or ""), new_context) if new_context else None
+    if new_context is not None and prompt is None:
+        return {"error": f"Subagent '{sid}' cannot have its context edited (it has no rebuildable brief). "
+                         "Stop it and dispatch a new task, or edit only its goal."}
     with _lock:
-        entry = _owned_entry_locked(sid, parent_agent)
-        if entry is None:
+        if _queued.get(sid) is not entry:
             return None
-        if new_goal is None and new_context is None:
-            return {"error": "action='edit' needs 'new_goal' and/or 'new_context' (each replaces the old one in full)."}
-        child, task = entry["agent"], entry["task"]
-        if new_context is not None:
-            prompt = _rebuilt_prompt(child, new_goal or task["goal"], new_context)
-            if prompt is None:
-                return {"error": f"Subagent '{sid}' cannot have its context edited (it has no rebuildable brief). "
-                                 "Stop it and dispatch a new task, or edit only its goal."}
+        if prompt is not None:
             child.ephemeral_system_prompt = prompt  # never sent yet: the child has not made an API call
             task["context"] = new_context
         if new_goal is not None:
