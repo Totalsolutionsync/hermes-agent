@@ -97,6 +97,17 @@ _INJECTED_TAIL_RE = re.compile(
 )
 
 
+# A worker's dry run or test turn (e.g. 'DRY RUN (progress-driver-checkin-fix-1111): this is a
+# test ...' replaying a cron prompt with pasted script output). Worker-authored, never the owner
+# correcting the agent, so nothing in it is a correction (11 Nov 2026: one was recorded twice).
+_TEST_TURN_RE = re.compile(r"^\s*\[?\s*(?:(?i:dry[ -]?run)|TEST(?: RUN)?)\s*(?:\]|\(|:)")
+
+
+def is_test_turn(message: str) -> bool:
+    """True when *message* opens with a dry-run / test marker ('DRY RUN (...):', '[TEST]')."""
+    return bool(_TEST_TURN_RE.match(message or ""))
+
+
 def is_system_message(message: str) -> bool:
     """True when *message* was written by the harness, not typed by a person."""
     text = (message or "").lstrip()
@@ -113,7 +124,7 @@ def human_text(message: str) -> str:
     out_of_band = _OUT_OF_BAND_RE.match(text)
     if out_of_band:
         text = out_of_band.group(1)
-    if is_system_message(text):
+    if is_system_message(text) or is_test_turn(text):
         return ""
     try:
         from agent.skill_commands import extract_user_instruction_from_skill_message

@@ -323,3 +323,38 @@ def test_cron_lookup_failure_records_nothing(hermes_home):
     _settle(provider)
 
     assert client.feedback == []
+
+
+# cmo-memory-followups-1128: on 11 Nov a worker's replay of the Progress driver check-in
+# ("DRY RUN (progress-driver-checkin-fix-1111): this is a test ...", platform oneshot) was
+# recorded twice as an owner correction: the pasted fact sheet said "already done" /
+# "already merged". A dry run or test turn is worker-authored, never the owner correcting us.
+@pytest.mark.parametrize(
+    "message",
+    [
+        "DRY RUN (progress-driver-checkin-fix-1111): this is a test of the scheduled check-in.\n\n"
+        "## Script Output\n```\nPR #5555 already merged; landing already done\n```",
+        "[DRY RUN] replay of the 9am cron: we agreed this was already done",
+        "dry-run: as I said, already shipped",
+        "TEST RUN (cmo-gate-1128): I already told you the deploy is Friday",
+        "[TEST] you forgot the cover",
+    ],
+)
+def test_dry_run_or_test_turn_is_not_a_correction(hermes_home, message):
+    client = FakeKynver()
+    provider = _provider(client)
+
+    provider.on_turn_start(1, message)
+    _settle(provider)
+
+    assert client.feedback == []
+
+
+def test_owner_talking_about_a_dry_run_is_still_a_correction(hermes_home):
+    client = FakeKynver()
+    provider = _provider(client)
+
+    provider.on_turn_start(1, "the dry run is fine, but I already told you the deploy is Friday")
+    _settle(provider)
+
+    assert len(client.feedback) == 1
