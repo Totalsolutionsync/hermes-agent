@@ -687,6 +687,10 @@ DEFAULT_CONFIG = {
         "idle_compact_after_seconds": 0,
         # Opt-in: write the next summary in the background near the trigger; compaction uses (or waits for) it if it still covers the same messages.
         "prepare_ahead": False,
+        # Opt-in, needs prepare_ahead (0 = off): past the trigger but below this token count, an automatic
+        # compaction waits for the background summary instead of blocking the reply; it splices instantly
+        # once the summary is ready, or runs inline at this ceiling. Clamped to 90% of the model window.
+        "defer_ceiling_tokens": 0,
     },
     # Anthropic prompt caching (Claude via OpenRouter or native API). cache_ttl: "5m" | "1h" | "auto"
     # (auto = 1h for human-paced sessions — cli/tui/desktop/messaging — and 5m for subagent, cron,

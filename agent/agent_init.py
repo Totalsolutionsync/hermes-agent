@@ -1501,6 +1501,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         codex_responses_compact_threshold=compact_threshold,
         idle_compact_after_seconds=idle_compact_after_seconds,
         prepare_ahead=is_truthy_value(cfg.get("prepare_ahead"), default=False),
+        defer_ceiling_tokens=max(0, _parse_config_int(cfg.get("defer_ceiling_tokens", 0), 0)),
     )
 
 
@@ -1944,6 +1945,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     if cs.prepare_ahead and isinstance(_cc, ContextCompressor):
         from agent.prepared_compaction import PreparedCompaction
         _cc.prepared_compaction = PreparedCompaction()
+        _cc._defer_ceiling_tokens = cs.defer_ceiling_tokens
     agent.compression_checkpoint_required = cs.checkpoint_required
     from agent.conversation_compression_checkpoint import _warn_checkpoint_required_without_capable_provider
     _warn_checkpoint_required_without_capable_provider(agent)

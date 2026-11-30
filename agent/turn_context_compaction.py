@@ -308,6 +308,12 @@ def _preflight_compression(
             getattr(agent, "codex_app_server_auto_compaction", "native"),
         )
     else:
+        _defer_ceiling = getattr(_compressor, "defer_ceiling", lambda: 0)()
+        if isinstance(_defer_ceiling, int) and not isinstance(_defer_ceiling, bool) and _defer_ceiling > 0:
+            # compression.defer_ceiling_tokens: start the background summary now (no-op if one is running,
+            # ready, or not near the trigger) so an over-trigger turn can defer to it instead of blocking.
+            from agent.prepared_compaction import maybe_prepare
+            maybe_prepare(agent, out.messages, origin="turn-start")
         _should_compress_now = _compressor.should_compress(_preflight_tokens)
         if not _should_compress_now:
             _compress_block_reason = _blocked_compress_reason(_compressor, _preflight_tokens)

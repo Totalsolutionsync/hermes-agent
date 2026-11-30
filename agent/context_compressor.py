@@ -3013,7 +3013,47 @@ class ContextCompressor(
             return False, None
         if self._automatic_compression_blocked():
             return False, self._compression_block_reason() or "blocked"
+        if self._defer_for_prepared_summary(tokens):
+            return False, None
         return True, None
+
+    # Opt-in (compression.defer_ceiling_tokens, needs prepare_ahead): between threshold_tokens and this
+    # ceiling an automatic compaction does not block the reply while the background summary is still
+    # being written; it fires as an instant splice once the summary is ready, or inline at the ceiling.
+    _defer_ceiling_tokens: int = 0
+    _defer_logged_for: Optional[int] = None
+
+    def defer_ceiling(self) -> int:
+        """The effective deferral ceiling in tokens (0 = off), never above 90% of the model window."""
+        ceiling = int(self._defer_ceiling_tokens or 0)
+        if ceiling <= self.threshold_tokens or self.prepared_compaction is None:
+            return 0
+        window = int(getattr(self, "context_length", 0) or 0)
+        if window > 0:
+            ceiling = min(ceiling, int(window * 0.9))
+        aux_ceiling = getattr(self, "_aux_context_ceiling", None)
+        if isinstance(aux_ceiling, int) and aux_ceiling > 0:
+            # Never defer past what the summariser can read: that turns a slow compaction into a failed one.
+            ceiling = min(ceiling, aux_ceiling)
+        return ceiling if ceiling > self.threshold_tokens else 0
+
+    def _defer_for_prepared_summary(self, tokens: int) -> bool:
+        """True while the prompt sits between the trigger and the deferral ceiling and the prepared pass can
+        still deliver a summary: compacting now would mean waiting on (or redoing) that pass mid-reply.
+        A ready summary, a benched or backed-off prepare path, or the ceiling all fall back to compacting."""
+        ceiling = self.defer_ceiling()
+        if not ceiling or tokens >= ceiling:
+            return False
+        state = self.prepared_compaction
+        if state is None or not state.can_still_deliver(self):
+            return False
+        if self._defer_logged_for != self.compression_count:
+            self._defer_logged_for = self.compression_count
+            logger.info(
+                "Compaction deferred: %d tokens >= trigger %d but < ceiling %d; the background summary is "
+                "not ready yet, so this turn is not blocked", tokens, self.threshold_tokens, ceiling,
+            )
+        return True
 
     def _compression_block_reason(self, *, ignore_cooldown: bool = False) -> str | None:
         """Block reason: ``"cooldown:<s>"``, ``"structural_backoff:<s>"``, ``"ineffective"``, or None (a cooldown the

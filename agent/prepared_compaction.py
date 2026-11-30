@@ -372,6 +372,15 @@ class PreparedCompaction:
             return None, _Miss("pass_failed_while_waiting", "running pass failed")
         return entry, None
 
+    def can_still_deliver(self, compressor: Any) -> bool:
+        """True while a background pass is running and can still publish: deferring the compaction to it keeps
+        the reply unblocked. False when a summary is ready (splice it now) or nothing is running (the
+        compaction runs inline, as without deferral)."""
+        with self._lock:
+            if self._entry is not None or self._pending is None:
+                return False
+            return not self._pending.cancelled.is_set()
+
     def _blocked(self, agent: Any, compressor: Any, origin: str) -> bool:
         if not getattr(agent, "compression_enabled", False) or getattr(agent, "_persist_disabled", False):
             return True  # compression off, or a background-review fork of the live session

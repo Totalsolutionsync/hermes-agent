@@ -717,3 +717,92 @@ def test_turn_that_crosses_the_trigger_splices_the_summary_prepared_during_its_t
     assert len([m for m in result["messages"] if m.get(COMPRESSED_SUMMARY_METADATA_KEY)]) == 1
     assert pass_during_tool == [prepare_ahead, False]
     assert summaries == [prepare_ahead], "one summariser call: on the worker with the flag, inline without"
+
+
+# --------------------------------------------------------------------------- deferral (defer_ceiling_tokens)
+
+
+def test_deferral_off_by_default_compacts_at_the_trigger():
+    cc = _compressor()
+    assert cc.defer_ceiling() == 0
+    assert cc.should_compress_info(cc.threshold_tokens + 1) == (True, None)
+
+
+def test_config_defer_ceiling_is_parsed_and_defaults_off():
+    from agent.agent_init import _parse_compression_config
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    agent = SimpleNamespace(model="m", provider="openrouter", api_mode="chat_completions", quiet_mode=True)
+    assert DEFAULT_CONFIG["compression"]["defer_ceiling_tokens"] == 0
+    assert _parse_compression_config(agent, {"compression": {}}).defer_ceiling_tokens == 0
+    on = {"compression": {"prepare_ahead": True, "defer_ceiling_tokens": 30000}}
+    assert _parse_compression_config(agent, on).defer_ceiling_tokens == 30000
+    bad = {"compression": {"defer_ceiling_tokens": "junk"}}
+    assert _parse_compression_config(agent, bad).defer_ceiling_tokens == 0
+
+
+def test_deferral_needs_prepare_ahead_and_a_ceiling_above_the_trigger():
+    off = _compressor(enabled=False)
+    off._defer_ceiling_tokens = 30000
+    assert off.defer_ceiling() == 0, "no prepared path: nothing to defer to"
+    low = _compressor()
+    low._defer_ceiling_tokens = low.threshold_tokens
+    assert low.defer_ceiling() == 0
+    big = _compressor()
+    big._defer_ceiling_tokens = 10**9
+    assert big.defer_ceiling() == int(big.context_length * 0.9), "clamped below the model window"
+    big._aux_context_ceiling = big.threshold_tokens + 5000
+    assert big.defer_ceiling() == big.threshold_tokens + 5000, "clamped to the summariser's window"
+    big._aux_context_ceiling = big.threshold_tokens
+    assert big.defer_ceiling() == 0, "no room above the trigger: deferral off"
+
+
+def test_over_trigger_turn_defers_while_the_pass_runs_then_splices_instantly():
+    cc = _compressor()
+    cc._defer_ceiling_tokens = 30000
+    cc.gate = threading.Event()
+    msgs = _messages(30)
+    thread = pc.maybe_prepare(_agent(cc), msgs, origin="tool-batch")
+    assert thread is not None
+    wait_until(lambda: cc.prepared_compaction._pending is not None, what="pass running")
+
+    over = cc.threshold_tokens + 2000
+    assert cc.should_compress_info(over) == (False, None), "reply is not blocked while the summary is written"
+    assert cc.should_compress(29999) is False
+    assert cc.should_compress(30000) is True, "at the ceiling it compacts inline as before"
+
+    cc.gate.set()
+    thread.join(5.0)
+    assert cc.prepared_compaction._entry is not None
+    assert cc.should_compress(over) is True, "a ready summary splices on the next check"
+    compressed = cc.compress(_grow(msgs, 2), current_tokens=over)
+    assert [c["worker"] for c in cc.calls] == [True], "no inline summariser call: the prepared one is used"
+    assert "Summary v1" in _summary_row(compressed)["content"]
+
+
+def test_no_running_pass_compacts_inline_as_without_deferral():
+    cc = _compressor()
+    cc._defer_ceiling_tokens = 30000
+    assert cc.prepared_compaction._pending is None and cc.prepared_compaction._entry is None
+    assert cc.should_compress(cc.threshold_tokens + 1) is True
+
+
+def test_cancelled_pass_is_not_waited_on():
+    cc = _compressor()
+    cc._defer_ceiling_tokens = 30000
+    cc.gate = threading.Event()
+    msgs = _messages(30)
+    thread = pc.maybe_prepare(_agent(cc), msgs, origin="tool-batch")
+    wait_until(lambda: cc.prepared_compaction._pending is not None, what="pass running")
+    cc.prepared_compaction.discard("test")
+    assert cc.should_compress(cc.threshold_tokens + 1) is True
+    cc.gate.set()
+    thread.join(5.0)
+
+
+def test_blocked_compression_still_reports_its_reason_over_deferral():
+    cc = _compressor()
+    cc._defer_ceiling_tokens = 30000
+    with patch.object(type(cc), "_automatic_compression_blocked", return_value=True), \
+            patch.object(type(cc), "_compression_block_reason", return_value="ineffective"):
+        assert cc.should_compress_info(cc.threshold_tokens + 1) == (False, "ineffective")
