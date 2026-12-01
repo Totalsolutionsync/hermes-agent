@@ -29,6 +29,10 @@ LEASE_WAIT_SECONDS = 1800.0
 _REFRESH_WRITE_PATIENCE_S = 20.0
 # Headroom before expiry for one BEGIN IMMEDIATE blocked in the writer's 1s busy handler, plus jitter.
 _REFRESH_EXPIRY_MARGIN_S = 2.0
+# A tick that wakes with the authority already spent (the process was stalled) gets one short
+# holder-fenced renewal: enough for an idle writer, never a long wait under a lapsed lease (the turn
+# keeps running while it waits, and a successor may be about to claim the row).
+_LATE_RENEWAL_PATIENCE_S = 0.5
 
 
 class DurableTurnLease:
@@ -88,6 +92,9 @@ class DurableTurnLease:
         self.agent._touch_activity("starting new turn")
         from hermes_cli.observability.shared_metrics_process import arm_turn
         arm_turn(self.agent)
+        # Idle watchdogs subtract whole-process stalls; the ledger must run wherever turns do.
+        from agent.process_stall import ensure_started
+        ensure_started()
         from agent.periodic_scheduler import schedule
 
         self.timer_handles.append(schedule(self.refresh_tick, self.refresh_interval))
@@ -196,11 +203,48 @@ class DurableTurnLease:
         self._interrupt_turn("Session turn lease could not be refreshed; stopping to protect the transcript.")
         return False
 
+    def _renew_after_stall(self, started: float):
+        """The tick woke with the authority already spent: this process (or its scheduler) did not
+        run, so the lease was never renewed. Expiry makes the row reclaimable, not taken over
+        (the store's own transcript fence renews a still-matching owner the same way), so one
+        holder-fenced UPDATE answers whether a successor claimed it. Renewed: nobody did, keep the
+        turn. Miss, lock or error: ownership is unproven, stop. A whole-process stall (GIL held,
+        host thrashing) must not cost every in-flight turn its lease (1 Dec 2026 freeze)."""
+        late_s = max(0.0, started - self._authority_deadline)
+        session_id = self._current_session_id()
+        try:
+            renewed = self.db.refresh_session_turn_lease(
+                session_id, self.holder, ttl_seconds=LEASE_TTL_SECONDS,
+                patience_s=_LATE_RENEWAL_PATIENCE_S,
+            )
+        except Exception:
+            if self.stop.is_set():
+                return False
+            logger.warning(
+                "Session turn lease refresh ran %.0fs past its deadline and could not renew: %s",
+                late_s, session_id, exc_info=True,
+            )
+            self._interrupt_turn("Session turn lease could not be refreshed; stopping to protect the transcript.")
+            return False
+        if renewed:
+            self._authority_deadline = started + LEASE_TTL_SECONDS
+            logger.warning(
+                "Session turn lease refresh ran %.0fs past its deadline (process stalled); "
+                "the row was still ours and is renewed: %s", late_s, session_id,
+            )
+            return None
+        if self.stop.is_set():
+            return False
+        logger.error("Lost session turn lease while the process was stalled (%.0fs late): %s", late_s, session_id)
+        self._interrupt_turn("Session turn lease lost; stopping to protect the transcript.")
+        return False
+
     def refresh_tick(self):
         """One periodic renewal (every ``refresh_interval`` via the shared scheduler). A real
         miss (rowcount 0) or a non-lock error interrupts the turn. A SQLite lock is a missed
-        tick only while the next attempt still lands before ``_authority_deadline``. Returning
-        False stops the timer.
+        tick only while the next attempt still lands before ``_authority_deadline``. A tick that
+        starts with the authority already spent was delayed, not locked out: it renews once,
+        holder-fenced (``_renew_after_stall``). Returning False stops the timer.
 
         Acquisition reclaims a row once ``expires_at <= now``, even if the old process is
         alive. Holder-qualified release does not block that path, so a run of lock errors
@@ -218,7 +262,7 @@ class DurableTurnLease:
         # margin covers one BEGIN IMMEDIATE that blocks in SQLite's busy handler past the patience.
         patience = self._authority_deadline - _REFRESH_EXPIRY_MARGIN_S - started
         if patience <= 0:
-            return self._stop_on_exhausted_authority()
+            return self._renew_after_stall(started)
         try:
             if self.db.refresh_session_turn_lease(
                 self._current_session_id(), self.holder, ttl_seconds=LEASE_TTL_SECONDS,

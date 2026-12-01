@@ -901,6 +901,23 @@ class GatewayStartupMixin:
             _bg = getattr(self, "_background_tasks", None)
             if _bg is not None:
                 self._track_task_in(_bg, task)
+        self._start_stall_diagnostics()
+
+    def _start_stall_diagnostics(self) -> None:
+        """Whole-process + event-loop stall detection: records for ``/api/status`` (``stalls``) and a
+        GIL-independent stack dump under ``logs/`` (1 Dec 2026: an 11-minute freeze left no trace)."""
+        with _log_suppressed(logging.DEBUG, "Failed to start stall diagnostics", exc_info=True):
+            from agent.process_stall import ensure_started, watch_event_loop_lag
+            from gateway.shutdown_watchdog import _process_hermes_home
+            ensure_started(_process_hermes_home())
+            _existing = getattr(self, "_loop_lag_task", None)
+            if _existing is not None and not _existing.done():
+                return
+            task = self._loop_lag_task = asyncio.create_task(watch_event_loop_lag())
+            task._hermes_supervised_watcher = True  # type: ignore[attr-defined]
+            _bg = getattr(self, "_background_tasks", None)
+            if _bg is not None:
+                self._track_task_in(_bg, task)
 
     def _open_faulthandler_log(self):
         """Open (append) ``<log_dir>/gateway_faulthandler.log``, creating the directory."""

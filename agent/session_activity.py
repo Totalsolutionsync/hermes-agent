@@ -125,17 +125,28 @@ class AwakeIdleMeter:
     that sleeps 15 minutes mid-turn wakes up "idle" for 15 minutes and the first poll after resume
     kills a turn that never had a chance to run. ``time.monotonic()`` pauses during sleep on macOS
     (``mach_absolute_time``) and Linux (``CLOCK_MONOTONIC``), so the two clocks drift apart by the
-    time spent asleep. Call :meth:`measure` once per poll with the wall-clock idle seconds.
+    time spent asleep. A whole-process stall (no thread could run: GIL held, process stopped, host
+    starved) is credited the same way, from the ``agent.process_stall`` ledger: a turn cannot make
+    progress while nothing in its process runs, so that time is not the turn's idleness either.
+    Call :meth:`measure` once per poll with the wall-clock idle seconds.
     """
 
     def __init__(self) -> None:
+        from agent.process_stall import stalled_seconds_total
+
         self._wall, self._mono = time.time(), time.monotonic()
+        self._stalled_total = stalled_seconds_total()
         self._asleep_s = 0.0
 
     def measure(self, idle_s: float) -> float:
-        """Return *idle_s* minus the sleep observed since the agent's last activity."""
+        """Return *idle_s* minus the sleep and process stalls observed since the last activity."""
+        from agent.process_stall import stalled_seconds_total
+
         wall, mono = time.time(), time.monotonic()
+        stalled_total = stalled_seconds_total()
         slept_s = max(0.0, (wall - self._wall) - (mono - self._mono))
+        slept_s += max(0.0, stalled_total - self._stalled_total)
+        self._stalled_total = stalled_total
         # Activity since the previous sample (it is younger than the sampling interval) makes all
         # earlier credit predate it. A rarely sampled meter (stale-agent eviction samples only
         # when a message arrives) would otherwise keep charging old sleep against new idle time.

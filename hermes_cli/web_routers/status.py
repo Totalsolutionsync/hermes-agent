@@ -458,12 +458,13 @@ async def _advisory_pressure(status: dict[str, Any], home: Path) -> None:
     availability sweep for a condition the valve is already handling. Read-only, never raise.
     """
     for key, mod_name, fn_name in (("memory", "gateway.memory_status", "collect_memory_status"),
-                                   ("disk", "gateway.disk_status", "collect_disk_status")):
+                                   ("disk", "gateway.disk_status", "collect_disk_status"),
+                                   ("stalls", "gateway.stall_status", "collect_stall_status")):
         try:
             collect = getattr(importlib.import_module(mod_name), fn_name)
             status[key] = await run_in_threadpool(collect, home)
         except Exception:
-            status[key] = {"pressure": "unknown"}
+            status[key] = {"pressure": "unknown"} if key != "stalls" else {"status": "unknown"}
 
     try:
         # SQLite open + read: off the loop like the rest of the probe.

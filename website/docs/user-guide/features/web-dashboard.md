@@ -463,7 +463,7 @@ a chat under the selected profile.
 
 Returns agent version, gateway status, platform states, and active session count.
 
-The response also carries two advisory resource blocks (they never affect the
+The response also carries three advisory blocks (they never affect the
 `components`/`overall` health verdict):
 
 - **`memory`** — distilled from the gateway's 30-second heartbeat and the
@@ -481,10 +481,20 @@ The response also carries two advisory resource blocks (they never affect the
   `sampled_at`. Pressure is `elevated` below 512 MB free (or ≥85% used with
   under 4 GB headroom) and `critical` below 256 MB free (or ≥95% used with
   under 1 GB headroom).
+- **`stalls`** — stalls of 60 seconds or more recorded by the process-stall
+  monitor (`agent/process_stall.py`): `process` when no thread in the gateway
+  could run (GIL held by a C call, process stopped, host starved of CPU or
+  memory), `event_loop` when only the loop thread was blocked. Fields: `status`
+  (`ok`, or `stalled` while one happened in the last 24 hours), `count_24h`,
+  `longest_24h_s`, `last` (`kind`, `stalled_s`, `at`, `host_pressure` with
+  Linux PSI `avg60` and the 1-minute load average). A whole-process stall also
+  leaves every thread's stack in `logs/process-stall-stacks.log`, written by
+  faulthandler's C watchdog, which runs even while the GIL is held.
 
-Both collectors are fail-safe: any sampling error degrades the block to
-`{"pressure": "unknown"}` instead of failing the status endpoint. The numbers
-are coarse (whole MB, whole-percent) since `/api/status` is public.
+All collectors are fail-safe: any sampling error degrades the block to
+`{"pressure": "unknown"}` (`{"status": "unknown"}` for `stalls`) instead of
+failing the status endpoint. The numbers are coarse (whole MB, whole-percent)
+since `/api/status` is public.
 
 ### GET /api/chat/workspaces
 
