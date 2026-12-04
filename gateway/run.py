@@ -4545,6 +4545,17 @@ def _start_gateway_housekeeping(
         queue_watch = DeliveryQueueWatch(
             served_homes, lambda: _drain_restart_safe_cron_deliveries(adapters, loop, runner))
 
+    # Whole-host freeze (VM suspend): own 10 s thread, so a slow chore here cannot fake a gap.
+    # Real Event only: tests drive this loop with one-tick fake events whose wait() ends the loop.
+    try:
+        from gateway.host_pause import HostPauseDetector
+        if isinstance(stop_event, threading.Event):
+            HostPauseDetector(on_resume=lambda gap: _recover_after_host_pause(
+                gap, adapters=adapters, loop=loop, runner=runner)).start(stop_event)
+            logger.info("Host pause detector started")
+    except Exception:
+        logger.warning("Host pause detector failed to start", exc_info=True)
+
     logger.info("Gateway housekeeping started (interval=%ds)", interval)
     tick_count = 0
     while not stop_event.is_set():
@@ -4554,6 +4565,34 @@ def _start_gateway_housekeeping(
                 _housekeeping_chore(label, fn)
         wait_for_next_tick(stop_event, interval, queue_watch, _housekeeping_chore)
     logger.info("Gateway housekeeping stopped")
+
+
+def _recover_after_host_pause(gap: float, adapters=None, loop=None, runner=None) -> None:
+    """After a host freeze: log what was in flight, drain queued sends now, and replay every adapter's
+    failed deliveries at once instead of waiting for backoff timers. Runs on the detector thread."""
+    try:
+        in_flight = len(getattr(runner, "_running_agents", {}) or {}) if runner is not None else 0
+        api_runs = runner._active_api_run_count() if runner is not None and hasattr(runner, "_active_api_run_count") else 0
+    except Exception:
+        in_flight, api_runs = -1, -1
+    logger.warning("host_pause resume: gap=%ds in_flight_turns=%s api_runs=%s", int(gap), in_flight, api_runs)
+    if adapters is not None or runner is not None:
+        try:
+            _drain_restart_safe_cron_deliveries(adapters, loop, runner)
+        except Exception:
+            logger.warning("host_pause resume: delivery queue drain failed", exc_info=True)
+    if runner is None or loop is None or not hasattr(runner, "_redeliver_failed_obligations_for_platform"):
+        return
+    targets = [(p, None) for p in list((getattr(runner, "adapters", None) or {}).keys())]
+    for profile, amap in list((getattr(runner, "_profile_adapters", None) or {}).items()):
+        targets += [(p, profile) for p in list(amap.keys())]
+    for platform, profile in targets:
+        try:
+            coro = (runner._redeliver_failed_obligations_for_platform(platform) if profile is None
+                    else runner._redeliver_failed_obligations_for_platform(platform, profile=profile))
+            asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=60)
+        except Exception:
+            logger.warning("host_pause resume: redelivery failed for %s/%s", platform, profile, exc_info=True)
 
 
 def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, interval: int = 60):
