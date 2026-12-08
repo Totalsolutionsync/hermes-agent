@@ -45,27 +45,35 @@ def test_load_config_merges_profile_and_process_env(monkeypatch, tmp_path: Path)
     assert cfg.timeout == 2.5
 
 
-def test_load_config_defaults_agentos_api_to_railway_factory_host(monkeypatch, tmp_path: Path):
+def test_load_config_defaults_agentos_api_to_public_origin(monkeypatch, tmp_path: Path):
     env_path = tmp_path / ".env"
     env_path.write_text("KYNVER_API_KEY=profile-key\nKYNVER_AGENT_OS_SLUG=forge\n", encoding="utf-8")
     monkeypatch.setattr("plugins.memory.kynver.agentos_bridge._active_env_path", lambda: env_path)
 
     cfg = load_kynver_agentos_config({"UNRELATED": "1"})
 
-    assert cfg.api_url == "https://kynver-production.up.railway.app"
+    assert cfg.api_url == "https://www.kynver.com"
 
 
-def test_load_config_migrates_legacy_canonical_agentos_origins(monkeypatch, tmp_path: Path):
+def test_load_config_agentos_override_wins_over_api_url(monkeypatch, tmp_path: Path):
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "KYNVER_API_URL=https://www.kynver.com/\nKYNVER_API_KEY=profile-key\nKYNVER_AGENT_OS_SLUG=forge\n",
+        "KYNVER_API_URL=https://www.kynver.com/\nKYNVER_AGENTOS_API_URL=https://agentos-origin.example.test/\n"
+        "KYNVER_API_KEY=profile-key\nKYNVER_AGENT_OS_SLUG=forge\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("plugins.memory.kynver.agentos_bridge._active_env_path", lambda: env_path)
 
     cfg = load_kynver_agentos_config({"UNRELATED": "1"})
 
-    assert cfg.api_url == "https://kynver-production.up.railway.app"
+    assert cfg.api_url == "https://agentos-origin.example.test"
+
+
+def test_bridge_source_names_no_private_hosting_origin():
+    source = (Path(__file__).resolve().parents[3] / "plugins/memory/kynver/agentos_bridge.py").read_text(encoding="utf-8")
+
+    assert "railway.app" not in source
+    assert ".internal" not in source
 
 
 def test_load_config_preserves_custom_agentos_origin(monkeypatch, tmp_path: Path):
