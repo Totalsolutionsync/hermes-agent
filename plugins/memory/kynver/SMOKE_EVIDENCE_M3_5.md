@@ -37,7 +37,7 @@ Contract fixture defines:
 
 ```bash
 # Full Hermes provider smoke (via venv)
-/home/pizop/.hermes/hermes-agent/venv/bin/python \
+<hermes-checkout>/venv/bin/python \
   -m pytest tests/plugins/memory/test_kynver_provider.py -q -o 'addopts='
 # Result: 18 passed, 1 warning in 2.53s (2026-06-27)
 # M3.5 additions: 4 new tests all PASSED

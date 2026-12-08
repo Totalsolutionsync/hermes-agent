@@ -19,8 +19,8 @@ from typing import Any, Mapping
 
 from hermes_constants import get_hermes_home
 
-_DEFAULT_API_URL = "https://kynver-production.up.railway.app"
-_LEGACY_AGENTOS_API_URLS = {"https://kynver.com", "https://www.kynver.com"}
+# Public site URL. To use a different AgentOS host (staging, self-hosted), set KYNVER_API_URL.
+_DEFAULT_API_URL = "https://www.kynver.com"
 _DEFAULT_AGENT_OS_SLUG = "ghost"
 _DEFAULT_TIMEOUT_SECONDS = 3.0
 _DEFAULT_SIDE_EFFECT_TIMEOUT_SECONDS = 3.0
@@ -127,8 +127,6 @@ def load_kynver_agentos_config(
     memory_write_mode = raw_mwm if raw_mwm in _VALID_MEMORY_WRITE_MODES else _DEFAULT_MEMORY_WRITE_MODE
 
     api_url = (merged.get("KYNVER_API_URL") or _DEFAULT_API_URL).strip().rstrip("/")
-    if api_url in _LEGACY_AGENTOS_API_URLS:
-        api_url = _DEFAULT_API_URL
 
     return KynverAgentOSConfig(
         api_url=api_url,
