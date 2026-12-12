@@ -50,7 +50,6 @@ from .compaction_flush import CompactionFactFlusher, flush_enabled
 from .context import (
     AMBIENT_HEADER,
     fit_whole_items,
-    is_acknowledgement,
     item_fingerprint,
     item_key,
     load_context_settings,
@@ -59,6 +58,7 @@ from .context import (
 )
 from .pre_transition import TODO_TOOL_NAMES, normalize_hermes_status
 from .prefetch_guard import PrefetchGuard, degraded_notice
+from .recall_query import recall_query
 from .quality_feedback import (
     MISS_EMPTY,
     MISS_RATE_LIMITED,
@@ -491,9 +491,16 @@ class KynverMemoryProvider(MemoryProvider):
         # asking for something; a failed lookup there is pipeline noise, not a memory miss.
         if self._platform == "cron" or is_system_message(query):
             return
+        # A reply-quote header, wake notice or ack is not a question: no miss (memory-recall-query-hygiene).
+        shaped = recall_query(query)
+        if shaped.skip:
+            return
+        metadata = miss_metadata(reason, exc)
+        if shaped.test:
+            metadata["testTraffic"] = True  # QA probes ([BUG SWEEP ...]) stay out of L1 health
         self._record_feedback(
             "retrieval_miss", "negative", query, query_text=query, note=reason,
-            metadata=miss_metadata(reason, exc),
+            metadata=metadata,
         )
 
     def _recall_with_retry(self, path: str) -> Any:
@@ -715,10 +722,19 @@ class KynverMemoryProvider(MemoryProvider):
     def _prefetch_recall(self, query: str, *, session_id: str = "") -> str:
         if self._memory_disabled or not (query or "").strip():
             return ""
-        query = query.strip()
-        # "yes", "thanks", "option 2": nothing to recall (block diet, 12 Nov 2026). Standing rules are not gated.
-        if is_acknowledgement(query):
+        # Search on the owner's own words: no reply-quote header, <memory-context> block,
+        # attachment note or wake notice. Acks ("yes", "thanks", "option 2") and harness
+        # notices skip recall and log no miss (memory-recall-query-hygiene, 12 Dec 2026).
+        # Standing rules are not gated.
+        shaped = recall_query(query)
+        if shaped.skip:
+            skips = getattr(self, "_recall_skips", None)
+            if skips is None:
+                skips = self._recall_skips = {}
+            skips[shaped.skip] = skips.get(shaped.skip, 0) + 1
+            logger.debug("Kynver recall skipped (%s)", shaped.skip)
             return ""
+        query = shaped.text
         guard = self._prefetch_guard
         payload = guard.fresh(query)
         note = ""
