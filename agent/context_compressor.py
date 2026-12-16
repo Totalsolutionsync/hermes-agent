@@ -36,6 +36,7 @@ from agent.context_compressor_window import CompactionWindowMixin
 from agent.context_compressor_prune import ProactivePruneMixin
 from agent.context_compressor_summary import SummaryDispatchMixin
 from agent.context_compressor_retry import retryable_user_text
+from agent.named_people import contact_details, named_people
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule,
@@ -1040,14 +1041,35 @@ _ANCHOR_NOISE = frozenset({
 })
 
 
+def _build_people_anchor(turns: list[dict[str, Any]]) -> list[str]:
+    """Kynver bug #d3c91699: the verbatim-user section keeps only the newest messages, so names given early
+    were summarised away and the agent asked for them again. Anchor lines for people the USER named with a role, and the phones/emails/addresses the user typed."""
+    user_text = "\n".join(
+        _typed_user_text(_content_text_for_contains(m.get("content")))
+        for m in turns
+        if m.get("role") == "user"
+    )
+    if not user_text.strip():
+        return []
+    lines: list[str] = []
+    people = named_people(user_text)[:30]
+    if people:
+        lines.append("people: " + ", ".join(people))
+    details = contact_details(user_text)
+    if details:
+        lines.append("contact details: " + ", ".join(details))
+    return lines
+
+
 def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
     """Regex-harvest exact identifiers from the compacted region (LLM-free); per-category caps, most-frequent first."""
     contents = (_typed_user_text(m["content"]) if m.get("role") == "user" and isinstance(m.get("content"), str) else m.get("content") for m in turns)
     text = "\n".join(c for c in contents if isinstance(c, str) and c)
     if not text:
         return ""
-    sections: list[str] = []
-    used = 0
+    # People first: the budget cut below drops later categories, and a name is the costliest fact to re-ask.
+    sections: list[str] = _build_people_anchor(turns)
+    used = sum(len(line) for line in sections)
     for label, pattern, cap in _ANCHOR_PATTERNS:
         counts: dict[str, int] = {}
         last_seen: dict[str, int] = {}

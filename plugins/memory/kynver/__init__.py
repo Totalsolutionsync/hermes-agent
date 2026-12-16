@@ -11,6 +11,7 @@ from datetime import datetime, UTC
 from typing import Any, Optional
 
 from agent.memory_provider import MemoryProvider, spawn_context_thread
+from agent.named_people import named_people
 from tools.registry import tool_error
 
 from .agentos_bridge import (
@@ -831,10 +832,15 @@ class KynverMemoryProvider(MemoryProvider):
         )
         previous_assistant = self._previous_assistant_message(messages or [], user_content)
         user_reply = human_text(user_content)
+        # Bug #d3c91699: owners named without being asked ("the owners are Nicole Curcio and Nick Di Biase")
+        # never reached Contacts because only answers to a question were posted. Also post turns that name
+        # a person with a role; the server upserts them to Contacts. Still nothing for ordinary chat.
         if (
-            previous_assistant
-            and user_reply
-            and self._assistant_asked_user(previous_assistant)
+            user_reply
+            and (
+                (previous_assistant and self._assistant_asked_user(previous_assistant))
+                or named_people(user_reply)
+            )
             and self._active
             and not self._memory_disabled
             and not self._observe_only
