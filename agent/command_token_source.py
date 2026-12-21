@@ -25,8 +25,18 @@ logger = logging.getLogger(__name__)
 # Treat a token as spent slightly before expiry so a request can't be signed with one that dies in
 # flight (60s = usual OAuth cache leeway).
 _TOKEN_REFRESH_LEEWAY_SECONDS = 60.0
-# Helpers answer from a local cache in milliseconds; this long means hung.
-_MINT_TIMEOUT_SECONDS = 15
+# Most helpers answer in milliseconds, but a keyring-backed one (`kynver-secret-stdout`, Windows DPAPI via
+# powershell) takes ~2.5 s per read and retries itself when the keyring is busy; 45 s still means hung.
+_MINT_TIMEOUT_SECONDS = 45
+# A helper that EXITS non-zero (keyring locked / busy, broker blip) is retried in-process this many times
+# with short backoff before the request fails. Timeouts and bad output are not retried (not transient).
+_MINT_ATTEMPTS = 3
+_MINT_BACKOFF_SECONDS = (1.0, 2.0)
+# Mint failed but the last good token has not hard-expired (no-TTL keys: minted within this window):
+# keep serving it and try the helper again after _STALE_RETRY_SECONDS. 21 Dec 2026: one flaky keyring read
+# failed whole chat turns for Shade although the same key had been read fine seconds earlier.
+_NO_TTL_STALE_MAX_SECONDS = 24 * 3600.0
+_STALE_RETRY_SECONDS = 60.0
 # No advertised expiry: nothing in the request path re-mints on 401 (the SDK retries 429/5xx only), so
 # a process-lifetime cache would 401 forever once the token died. Re-mint on a bounded window instead.
 _NO_TTL_REFRESH_SECONDS = 900.0
@@ -34,6 +44,10 @@ _NO_TTL_REFRESH_SECONDS = 900.0
 
 class CommandTokenError(RuntimeError):
     """A ``key_cmd`` failed to produce a usable token."""
+
+
+class _CommandExitError(CommandTokenError):
+    """The helper exited non-zero: possibly transient (locked keyring, broker blip), so retried."""
 
 
 def materialize_probe_api_key(api_key: object) -> str:
@@ -67,7 +81,7 @@ def _mint(command: str, label: str) -> tuple[str, Optional[float]]:
     if completed.returncode != 0:
         # NEVER include stdout/stderr (may hold a token) or the command string (may embed
         # `--client-secret=…`); name the provider instead.
-        raise CommandTokenError(
+        raise _CommandExitError(
             f"key_cmd for provider {label!r} exited {completed.returncode}. "
             f"Run that provider's key_cmd manually to see why "
             f"(e.g. `databricks auth login` if its OAuth session expired)."
@@ -114,6 +128,53 @@ def _mint(command: str, label: str) -> tuple[str, Optional[float]]:
     return token, None
 
 
+def _mint_with_retry(command: str, label: str) -> tuple[str, Optional[float]]:
+    """``_mint`` with a short retry when the helper exits non-zero (the transient case)."""
+    for attempt in range(_MINT_ATTEMPTS):
+        try:
+            return _mint(command, label)
+        except _CommandExitError as exc:
+            if attempt + 1 >= _MINT_ATTEMPTS:
+                raise
+            delay = _MINT_BACKOFF_SECONDS[min(attempt, len(_MINT_BACKOFF_SECONDS) - 1)]
+            logger.warning("%s Retrying in %.0fs (attempt %d/%d).", exc, delay, attempt + 2, _MINT_ATTEMPTS)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+class _SharedToken:
+    """One cache per key_cmd for the whole process (memory only, never on disk)."""
+
+    __slots__ = ("expires_at", "hard_expires_at", "lock", "token")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.token = ""
+        self.expires_at = 0.0
+        self.hard_expires_at: Optional[float] = None
+
+
+# 21 Dec 2026: every agent, auxiliary client and background review built its own CommandTokenSource, so a
+# single chat turn ran the helper many times and the overlapping keyring reads failed each other. All
+# sources with the same command now share one cache and one in-flight mint.
+_SHARED: dict[str, _SharedToken] = {}
+_SHARED_GUARD = threading.Lock()
+
+
+def _shared_entry(command: str) -> _SharedToken:
+    with _SHARED_GUARD:
+        entry = _SHARED.get(command)
+        if entry is None:
+            entry = _SHARED[command] = _SharedToken()
+        return entry
+
+
+def _reset_shared_token_cache() -> None:
+    """Tests only: forget every cached token."""
+    with _SHARED_GUARD:
+        _SHARED.clear()
+
+
 class CommandTokenSource:
     """Callable returning a bearer token, cached until shortly before expiry."""
 
@@ -122,24 +183,48 @@ class CommandTokenSource:
     def __init__(self, command: str, label: str = "custom") -> None:
         self._command = command
         self._label = label or "custom"
-        self._lock = threading.Lock()
-        self._token = ""
-        self._expires_at: float = 0.0
+        self._entry = _shared_entry(command)
 
     @property
     def cache_identity(self) -> str:
         """Stable catalog identity; token rotation must not mint on cache reads."""
         return f"cmd:{self._command}"
 
+    @property
+    def _token(self) -> str:
+        return self._entry.token
+
+    @property
+    def _expires_at(self) -> float:
+        return self._entry.expires_at
+
+    @_expires_at.setter
+    def _expires_at(self, value: float) -> None:
+        self._entry.expires_at = value
+
     def __call__(self) -> str:
-        with self._lock:
-            if self._token and time.monotonic() < self._expires_at:
-                return self._token
-            token, ttl = _mint(self._command, self._label)
-            self._token = token
-            self._expires_at = time.monotonic() + (
+        entry = self._entry
+        with entry.lock:
+            now = time.monotonic()
+            if entry.token and now < entry.expires_at:
+                return entry.token
+            try:
+                token, ttl = _mint_with_retry(self._command, self._label)
+            except CommandTokenError as exc:
+                if entry.token and entry.hard_expires_at is not None and now < entry.hard_expires_at:
+                    entry.expires_at = now + _STALE_RETRY_SECONDS
+                    logger.warning(
+                        "%s Reusing the last good key for provider %s; trying the helper again in %.0fs.",
+                        exc, self._label, _STALE_RETRY_SECONDS,
+                    )
+                    return entry.token
+                raise
+            now = time.monotonic()
+            entry.token = token
+            entry.expires_at = now + (
                 max(ttl - _TOKEN_REFRESH_LEEWAY_SECONDS, 5.0) if ttl else _NO_TTL_REFRESH_SECONDS
             )
+            entry.hard_expires_at = now + (ttl if ttl else _NO_TTL_STALE_MAX_SECONDS)
             logger.debug(
                 "Minted key_cmd token for provider %s (ttl=%s)",
                 self._label, f"{int(ttl)}s" if ttl else "unknown",

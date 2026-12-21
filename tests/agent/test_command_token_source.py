@@ -28,6 +28,18 @@ from agent.command_token_source import (
 from datetime import UTC
 
 
+@pytest.fixture(autouse=True)
+def _fresh_shared_cache():
+    """The token cache is process-wide (one per command): isolate every test."""
+    import agent.command_token_source as cts
+
+    if hasattr(cts, "_reset_shared_token_cache"):
+        cts._reset_shared_token_cache()
+    yield
+    if hasattr(cts, "_reset_shared_token_cache"):
+        cts._reset_shared_token_cache()
+
+
 class TestMinting:
     def test_bare_token_stdout(self):
         source = CommandTokenSource("printf 'tok-abc'", "dbx")
@@ -421,3 +433,57 @@ class TestExplicitCallableSurvivesCustomResolution:
     def test_string_key_is_still_stripped(self, monkeypatch, shape):
         seen = self._resolve(monkeypatch, shape, " sk-x ")
         assert seen.get("api_key") == "sk-x"
+
+
+class TestFlakyHelperResilience:
+    """21 Dec 2026, Shade (Venice via `kynver-secret-stdout`): the Windows keyring read failed
+    intermittently, overlapping reads failed each other, and one failed read failed the whole chat
+    turn ("key_cmd ... exited 1") although the key had been read fine moments earlier."""
+
+    @staticmethod
+    def _no_sleep(monkeypatch):
+        import agent.command_token_source as cts
+
+        monkeypatch.setattr(cts.time, "sleep", lambda s: None)
+
+    def test_sources_with_the_same_command_share_one_mint(self, tmp_path):
+        calls = tmp_path / "calls"
+        cmd = f"printf x >> {calls}; printf 'tok-good'"
+        assert CommandTokenSource(cmd, "Venice.ai")() == "tok-good"
+        assert CommandTokenSource(cmd, "Venice.ai")() == "tok-good"  # a second agent / aux client
+        assert len(calls.read_text()) == 1, "each source re-ran the keyring helper"
+
+    def test_a_transient_nonzero_exit_is_retried(self, tmp_path, monkeypatch):
+        self._no_sleep(monkeypatch)
+        calls = tmp_path / "calls"
+        cmd = f"printf x >> {calls}; [ $(wc -c < {calls}) -gt 2 ] || exit 1; printf 'tok-good'"
+        assert CommandTokenSource(cmd, "Venice.ai")() == "tok-good"
+        assert len(calls.read_text()) == 3
+
+    def test_failed_refresh_serves_the_last_good_key(self, tmp_path, monkeypatch):
+        self._no_sleep(monkeypatch)
+        flag = tmp_path / "broken"
+        cmd = f"[ -e {flag} ] && exit 1; printf 'tok-good'"
+        src = CommandTokenSource(cmd, "Venice.ai")
+        assert src() == "tok-good"
+        flag.write_text("x")
+        src._expires_at = time.monotonic() - 1  # refresh window crossed; keyring now failing
+        assert src() == "tok-good"
+        assert src._expires_at > time.monotonic(), "must back off before re-running the helper"
+
+    def test_no_good_key_yet_still_raises_clearly(self, monkeypatch):
+        self._no_sleep(monkeypatch)
+        with pytest.raises(CommandTokenError, match="exited 1"):
+            CommandTokenSource("exit 1", "Venice.ai")()
+
+    def test_a_hard_expired_token_is_not_served_stale(self, tmp_path, monkeypatch):
+        self._no_sleep(monkeypatch)
+        flag = tmp_path / "broken"
+        cmd = f"""[ -e {flag} ] && exit 1; printf '{{"access_token":"t","expires_in":3600}}'"""
+        src = CommandTokenSource(cmd, "dbx")
+        assert src() == "t"
+        flag.write_text("x")
+        src._expires_at = time.monotonic() - 1
+        src._entry.hard_expires_at = time.monotonic() - 1  # really dead
+        with pytest.raises(CommandTokenError):
+            src()
