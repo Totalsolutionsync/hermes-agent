@@ -487,3 +487,38 @@ class TestFlakyHelperResilience:
         src._entry.hard_expires_at = time.monotonic() - 1  # really dead
         with pytest.raises(CommandTokenError):
             src()
+
+    def test_callers_get_the_last_good_key_while_another_refreshes(self, tmp_path, monkeypatch):
+        """A slow refresh (keyring read with retries) must not stall parallel LLM / aux calls."""
+        import threading
+
+        self._no_sleep(monkeypatch)
+        cmd = "printf 'tok-good'"
+        src = CommandTokenSource(cmd, "Venice.ai")
+        assert src() == "tok-good"
+        src._expires_at = time.monotonic() - 1  # refresh due
+        src._entry.lock.acquire()  # simulate a refresh in flight on another thread
+        try:
+            got: list[str] = []
+            t = threading.Thread(target=lambda: got.append(CommandTokenSource(cmd, "Venice.ai")()))
+            t.start()
+            t.join(timeout=2)
+            assert not t.is_alive(), "caller queued behind the in-flight refresh"
+            assert got == ["tok-good"]
+        finally:
+            src._entry.lock.release()
+
+    def test_with_no_good_key_a_caller_waits_for_the_refresh(self, monkeypatch):
+        import threading
+
+        self._no_sleep(monkeypatch)
+        src = CommandTokenSource("printf 'tok-new'", "Venice.ai")
+        src._entry.lock.acquire()
+        got: list[str] = []
+        t = threading.Thread(target=lambda: got.append(src()))
+        t.start()
+        t.join(timeout=0.3)
+        assert t.is_alive(), "with nothing cached the caller must wait, not fail"
+        src._entry.lock.release()
+        t.join(timeout=10)
+        assert got == ["tok-new"]

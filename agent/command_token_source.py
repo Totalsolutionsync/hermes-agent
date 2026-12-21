@@ -202,34 +202,54 @@ class CommandTokenSource:
     def _expires_at(self, value: float) -> None:
         self._entry.expires_at = value
 
+    def _usable_stale(self, now: float) -> Optional[str]:
+        entry = self._entry
+        if entry.token and entry.hard_expires_at is not None and now < entry.hard_expires_at:
+            return entry.token
+        return None
+
     def __call__(self) -> str:
         entry = self._entry
-        with entry.lock:
-            now = time.monotonic()
-            if entry.token and now < entry.expires_at:
+        # Another caller is already refreshing (a slow keyring read can take tens of seconds with retries):
+        # while the last good key has not hard-expired, answer with it at once instead of queueing behind
+        # the helper, so parallel LLM calls / aux clients never stall on one refresh.
+        if not entry.lock.acquire(blocking=False):
+            stale = self._usable_stale(time.monotonic())
+            if stale is not None:
+                return stale
+            entry.lock.acquire()
+        try:
+            return self._call_locked()
+        finally:
+            entry.lock.release()
+
+    def _call_locked(self) -> str:
+        entry = self._entry
+        now = time.monotonic()
+        if entry.token and now < entry.expires_at:
+            return entry.token
+        try:
+            token, ttl = _mint_with_retry(self._command, self._label)
+        except CommandTokenError as exc:
+            if self._usable_stale(now) is not None:
+                entry.expires_at = now + _STALE_RETRY_SECONDS
+                logger.warning(
+                    "%s Reusing the last good key for provider %s; trying the helper again in %.0fs.",
+                    exc, self._label, _STALE_RETRY_SECONDS,
+                )
                 return entry.token
-            try:
-                token, ttl = _mint_with_retry(self._command, self._label)
-            except CommandTokenError as exc:
-                if entry.token and entry.hard_expires_at is not None and now < entry.hard_expires_at:
-                    entry.expires_at = now + _STALE_RETRY_SECONDS
-                    logger.warning(
-                        "%s Reusing the last good key for provider %s; trying the helper again in %.0fs.",
-                        exc, self._label, _STALE_RETRY_SECONDS,
-                    )
-                    return entry.token
-                raise
-            now = time.monotonic()
-            entry.token = token
-            entry.expires_at = now + (
-                max(ttl - _TOKEN_REFRESH_LEEWAY_SECONDS, 5.0) if ttl else _NO_TTL_REFRESH_SECONDS
-            )
-            entry.hard_expires_at = now + (ttl if ttl else _NO_TTL_STALE_MAX_SECONDS)
-            logger.debug(
-                "Minted key_cmd token for provider %s (ttl=%s)",
-                self._label, f"{int(ttl)}s" if ttl else "unknown",
-            )
-            return token
+            raise
+        now = time.monotonic()
+        entry.token = token
+        entry.expires_at = now + (
+            max(ttl - _TOKEN_REFRESH_LEEWAY_SECONDS, 5.0) if ttl else _NO_TTL_REFRESH_SECONDS
+        )
+        entry.hard_expires_at = now + (ttl if ttl else _NO_TTL_STALE_MAX_SECONDS)
+        logger.debug(
+            "Minted key_cmd token for provider %s (ttl=%s)",
+            self._label, f"{int(ttl)}s" if ttl else "unknown",
+        )
+        return token
 
 
 def build_command_token_provider(key_cmd: str, provider_label: str = "custom") -> Optional[CommandTokenSource]:
